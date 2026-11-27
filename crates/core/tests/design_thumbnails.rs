@@ -180,3 +180,40 @@ fn reads_the_tiff_preview_from_a_binary_eps() {
         PIXEL
     );
 }
+
+#[test]
+fn cdr_large_view_uses_the_thumbnail_if_the_page_is_blank() {
+    let mut thumbnail = RgbaImage::from_pixel(2, 1, Rgba(PIXEL));
+    thumbnail.put_pixel(1, 0, Rgba([255, 255, 255, 255]));
+    for (alpha, page_has_artwork) in [(0, false), (255, false), (255, true)] {
+        let mut page = RgbaImage::from_pixel(600, 400, Rgba([255, 255, 255, alpha]));
+        if page_has_artwork {
+            page.put_pixel(30, 40, Rgba(PIXEL));
+        }
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (path, image) in [
+            ("metadata/thumbnails/thumbnail.png", &thumbnail),
+            ("previews/page1.png", &page),
+        ] {
+            let mut buffer = Cursor::new(Vec::new());
+            image.write_to(&mut buffer, ImageFormat::Png).unwrap();
+            zip.start_file(path, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(buffer.get_ref()).unwrap();
+        }
+        let file = zip.finish().unwrap().into_inner();
+        let small = decode_design_thumbnail(Cursor::new(&file), "cdr", 96).unwrap();
+        assert_eq!(small.rgba, thumbnail.as_raw().as_slice());
+
+        let large = decode_design_thumbnail(Cursor::new(&file), "cdr", 3072).unwrap();
+        assert_eq!(
+            large.rgba,
+            if page_has_artwork {
+                page.as_raw()
+            } else {
+                thumbnail.as_raw()
+            }
+            .as_slice()
+        );
+    }
+}

@@ -178,20 +178,53 @@ fn cdr_package(file: impl Read + Seek, max_side: u32) -> Option<Thumbnail> {
         "previews/page1.png",
     ];
     if max_side > 512 {
-        // Later CDR files may carry a separate first-page preview larger than the thumbnail.
+        // Prefer the larger page image when CorelDRAW stored a usable one.
         paths.rotate_right(1);
     }
-    paths.into_iter().find_map(|name| {
+    let mut decode = |name| {
         let part = zip.by_name(name).ok()?;
         if part.size() > MAX_PREVIEW {
             return None;
         }
         let mut data = Vec::new();
         part.take(MAX_PREVIEW + 1).read_to_end(&mut data).ok()?;
-        (data.len() as u64 <= MAX_PREVIEW)
-            .then(|| decode_preview(&data, max_side))
-            .flatten()
-    })
+        if data.len() as u64 > MAX_PREVIEW {
+            return None;
+        }
+        decode_preview(&data, max_side).filter(Thumbnail::has_visible_pixels)
+    };
+    // An empty but opaque first page can hide a usable thumbnail.
+    let mut solid = None;
+    for path in paths {
+        if let Some(thumb) = decode(path) {
+            if thumb.has_visible_detail() {
+                return Some(thumb);
+            }
+            solid.get_or_insert(thumb);
+        }
+    }
+    solid
+}
+
+impl Thumbnail {
+    /// Whether any pixel can be displayed, ignoring RGB values hidden behind zero alpha.
+    pub fn has_visible_pixels(&self) -> bool {
+        self.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] != 0)
+    }
+
+    /// Whether the image contains more than one visible color or opacity.
+    pub fn has_visible_detail(&self) -> bool {
+        let Some((first, pixels)) = self.rgba.as_chunks::<4>().0.split_first() else {
+            return false;
+        };
+        pixels
+            .iter()
+            .any(|pixel| pixel[3] != first[3] || (pixel[3] != 0 && pixel[..3] != first[..3]))
+    }
 }
 
 fn decode_preview(data: &[u8], max_side: u32) -> Option<Thumbnail> {

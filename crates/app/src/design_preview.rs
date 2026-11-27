@@ -41,7 +41,20 @@ pub(crate) fn render(
     let embedded =
         |reader: &mut Box<dyn ReadSeek>| decode_design_thumbnail(reader, extension, side);
     match extension {
-        "psd" | "psb" | "cdr" => {
+        "cdr" => {
+            let stored = embedded(&mut source).filter(Thumbnail::has_visible_pixels);
+            // CorelDRAW's own preview may contain artwork the vector converter cannot draw.
+            if stored
+                .as_ref()
+                .is_some_and(|t| large || t.width.max(t.height) >= side)
+            {
+                return stored;
+            }
+            render_cdr(source.as_mut(), side)
+                .filter(|t| t.has_visible_pixels() && (stored.is_none() || t.has_visible_detail()))
+                .or(stored)
+        }
+        "psd" | "psb" => {
             // Use the embedded bitmap in the grid when it already has enough pixels.
             let stored = if large { None } else { embedded(&mut source) };
             if stored
@@ -50,12 +63,7 @@ pub(crate) fn render(
             {
                 return stored;
             }
-            let rendered = if extension == "cdr" {
-                render_cdr(source.as_mut(), side)
-            } else {
-                decode_psd_composite(&mut source, side)
-            };
-            rendered
+            decode_psd_composite(&mut source, side)
                 .or(stored)
                 .or_else(|| large.then(|| embedded(&mut source)).flatten())
         }
