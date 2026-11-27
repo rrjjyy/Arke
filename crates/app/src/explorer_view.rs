@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use arke_core::Entry;
 use arke_core::NavKind;
 use arke_core::SortColumn;
+use arke_core::entry::EntryKind;
 use arke_core::filetype::{FileKind, file_kind};
 use arke_core::format::{format_count, format_size};
 use arke_core::path::NameError;
@@ -1032,16 +1033,36 @@ impl Explorer {
         // Elsewhere (network shares) only type icons: they read no file.
         let allowed = self.media_ok(&dir, cx);
         let thumb_px = (thumbnails && self.show_thumbnails).then(|| self.thumbnail_px());
-        let key = |ix: usize| {
+        let settings = crate::settings::SettingsStore::try_global(cx);
+        let covers = settings
+            .as_ref()
+            .map(|store| &store.read(cx).settings.folder_covers)
+            .filter(|covers| !covers.is_empty());
+        let folder_px = thumb_px.map(|_| {
+            arke_core::thumbs::source_size(f32::from(self.tile().icon) * 0.68, self.ui_scale)
+        });
+        let key = |ix: usize, visible: bool| {
             entries.get(ix).and_then(|e| {
-                if allowed {
-                    MediaKey::sized(&dir, e, thumb_px)
-                } else {
-                    MediaKey::type_icon(e)
+                if !allowed {
+                    return MediaKey::type_icon(e);
                 }
+                if e.kind == EntryKind::Dir {
+                    return folder_px
+                        .filter(|_| visible && !e.is_cloud_placeholder())
+                        .map(|px| {
+                            let path = dir.join(&*e.name);
+                            let cover = covers
+                                .and_then(|choices| {
+                                    choices.get(&crate::folder_views::folder_key(&path))
+                                })
+                                .map(|name| Arc::from(name.as_str()));
+                            MediaKey::folder(path, e, px, cover)
+                        });
+                }
+                MediaKey::sized(&dir, e, thumb_px)
             })
         };
-        let keys: Vec<Option<MediaKey>> = range.clone().map(key).collect();
+        let keys: Vec<Option<MediaKey>> = range.clone().map(|ix| key(ix, true)).collect();
         // A page ahead, then a page back (scrolling back finds them still decoded).
         let prefetch_end = (range.end + range.len()).min(entries.len());
         let prefetch_start = range.start.saturating_sub(range.len());
@@ -1049,8 +1070,12 @@ impl Explorer {
             .iter()
             .flatten()
             .cloned()
-            .chain((range.end..prefetch_end).filter_map(key))
-            .chain((prefetch_start..range.start).rev().filter_map(key))
+            .chain((range.end..prefetch_end).filter_map(|ix| key(ix, false)))
+            .chain(
+                (prefetch_start..range.start)
+                    .rev()
+                    .filter_map(|ix| key(ix, false)),
+            )
             .collect();
         self.media.update(cx, |m, cx| m.want(wanted, cx));
         let media = self.media.read(cx);
@@ -3046,6 +3071,24 @@ fn plain_visual(
     icon_size: Pixels,
 ) -> AnyElement {
     if let Some(image) = image {
+        if entry.kind == EntryKind::Dir {
+            return div()
+                .relative()
+                .size(icon_size)
+                .flex_none()
+                .child(kind_icon(FileKind::Folder, icon_size))
+                .child(
+                    img(image)
+                        .absolute()
+                        .left(icon_size * 0.16)
+                        .top(icon_size * 0.37)
+                        .w(icon_size * 0.68)
+                        .h(icon_size * 0.47)
+                        .rounded(theme::r_4())
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element();
+        }
         // System icons are small squares and keep icon size; thumbnails fill the image area.
         let size = if image.size(0).width.0 <= 64 {
             icon_size
@@ -3167,6 +3210,7 @@ impl Explorer {
             self.render_context_menu(cx),
             self.render_quick_look(window, cx),
             self.render_confirm(window, cx),
+            self.render_folder_cover(window, cx),
         ]
         .into_iter()
         .flatten()

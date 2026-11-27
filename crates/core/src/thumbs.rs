@@ -2,6 +2,9 @@
 //! thumbnail providers are not used since they are third-party shell extensions.
 //! Local disks only; the caller decides.
 
+mod design;
+pub use design::decode_design_thumbnail;
+
 use std::io::Cursor;
 
 use image::metadata::Orientation;

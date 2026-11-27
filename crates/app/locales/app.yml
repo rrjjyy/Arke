@@ -10093,3 +10093,28 @@ tabs.drop_into_window:
   es: Suelte para mover a esta ventana
   pt-BR: Solte para mover para esta janela
   ja: 離すとこのウィンドウに移動します
+
+menu.folder_cover:
+  en: Change folder preview
+  zh-TW: 更換資料夾預覽圖
+  zh-CN: 更换文件夹预览图
+  de: Ordnervorschau ändern
+  es: Cambiar vista previa de la carpeta
+  pt-BR: Alterar prévia da pasta
+  ja: フォルダーのプレビューを変更
+folder_cover.auto:
+  en: Choose automatically
+  zh-TW: 自動選擇
+  zh-CN: 自动选择
+  de: Automatisch auswählen
+  es: Elegir automáticamente
+  pt-BR: Escolher automaticamente
+  ja: 自動で選択
+folder_cover.empty:
+  en: There are no supported images in this folder.
+  zh-TW: 此資料夾沒有支援的圖片。
+  zh-CN: 此文件夹没有支持的图片。
+  de: Dieser Ordner enthält keine unterstützten Bilder.
+  es: No hay imágenes compatibles en esta carpeta.
+  pt-BR: Esta pasta não tem imagens compatíveis.
+  ja: このフォルダーに対応する画像がありません。

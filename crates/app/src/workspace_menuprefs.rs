@@ -100,6 +100,13 @@ pub(crate) const MENU_PREFS: &[MenuPref] = &[
         note: Some("menupref.folders"),
     },
     MenuPref {
+        key: "folder_cover",
+        switch_id: Some("menu-pref-folder_cover"),
+        icon: Icon::Image,
+        label: "menu.folder_cover",
+        note: Some("menupref.folders"),
+    },
+    MenuPref {
         key: "pin",
         switch_id: Some("menu-pref-pin"),
         icon: Icon::Pin,
@@ -850,6 +857,7 @@ fn preview_rows(s: &Settings) -> Vec<Option<PreviewRow>> {
             ..preview_row(Some("new"), Icon::Plus, t!("menu.new").into_owned())
         }),
         row("search_folder", Icon::Search, "menu.search_in_folder"),
+        row("folder_cover", Icon::Image, "menu.folder_cover"),
         None,
         row("pin", Icon::Pin, "sidebar.add_favorite"),
         row("terminal", Icon::Terminal, "menu.open_terminal"),

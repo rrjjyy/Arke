@@ -434,7 +434,7 @@ impl Explorer {
 }
 
 /// Dialog button: primary uses the accent color (danger for delete), the other is outlined.
-fn dialog_button(
+pub(super) fn dialog_button(
     id: &'static str,
     label: SharedString,
     primary: bool,

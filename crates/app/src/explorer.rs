@@ -47,6 +47,8 @@ mod details;
 mod dnd;
 #[path = "explorer_filters.rs"]
 mod filters;
+#[path = "explorer_folder_preview.rs"]
+mod folder_preview;
 #[path = "explorer_folder_view.rs"]
 mod folder_view;
 #[path = "explorer_groups.rs"]
@@ -271,6 +273,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     scope::bind_keys(cx);
     ops::bind_keys(cx);
     confirm::bind_keys(cx);
+    folder_preview::bind_keys(cx);
     menu::bind_keys(cx);
 }
 
@@ -690,6 +693,7 @@ pub(crate) struct Explorer {
     seen_defaults: (SortSpec, ViewMode),
     /// Per-folder view memory as this tab sees it (`explorer_folder_view.rs`).
     folder_view: folder_view::State,
+    folder_cover_picker: Option<folder_preview::CoverPicker>,
     /// Show extensions; show thumbnails in grid (settings).
     pub(crate) show_extensions: bool,
     /// Folders' localized names in this listing (#370).
@@ -1119,6 +1123,7 @@ impl Explorer {
                 settings.read(cx).settings.remember_folder_views && bench.is_none(),
                 folder_views.read(cx),
             ),
+            folder_cover_picker: None,
             show_extensions: settings.read(cx).settings.show_extensions,
             localized: localized_names::LocalizedNames::default(),
             show_checkboxes: settings.read(cx).settings.show_checkboxes,
@@ -1865,6 +1870,10 @@ impl Explorer {
 
     pub(crate) fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
         self.folder_sizes.invalidate();
+        if let Some(parent) = self.current_path().map(Path::to_path_buf) {
+            self.media
+                .update(cx, |m, _| m.refresh_folder_covers(&parent));
+        }
         self.reload(cx);
         if self.search_mode {
             // Refresh also rewalks subfolders.

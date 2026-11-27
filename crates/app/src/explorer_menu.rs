@@ -128,6 +128,7 @@ pub(crate) enum MenuCommand {
     MoveToPeer,
     /// Use this image as the Arke background.
     SetBackground,
+    FolderCover,
     /// Import this `.json` as an Arke settings backup.
     ImportSettings,
     /// Path bar: copy the address as plain text, without quotes.
@@ -301,7 +302,7 @@ const fn glyph_for(command: MenuCommand) -> Option<Icon> {
         C::Properties => Icon::Info,
         C::OpenWith(_) | C::ChooseApp => Icon::OpenWith,
         C::ImportSettings => Icon::Settings,
-        C::SetBackground => Icon::Image,
+        C::SetBackground | C::FolderCover => Icon::Image,
         C::KeepOnDevice => Icon::Drive,
         C::OpenFileLocation | C::GoToLinkTarget => Icon::Folder,
         C::ToggleSearchNetwork | C::SearchInFolder => Icon::Search,
@@ -1538,6 +1539,9 @@ impl Explorer {
                 ]));
             }
             entries.push(item(t!("menu.search_in_folder"), None, C::SearchInFolder));
+            if !self.target_is_link(path) {
+                entries.push(item(t!("menu.folder_cover"), None, C::FolderCover));
+            }
             entries.push(MenuEntry::Separator);
             entries.push(item(pin_label(pinned), None, C::TogglePin));
             // Network folders can be added to whole-PC search on their own, so large shares needn't
@@ -2124,6 +2128,11 @@ impl Explorer {
             C::ImportSettings => {
                 if let Some((path, false)) = targets.first().cloned() {
                     cx.emit(ExplorerEvent::ImportSettings(path));
+                }
+            }
+            C::FolderCover => {
+                if let Some((path, true)) = targets.into_iter().next() {
+                    self.open_folder_cover(path, window, cx);
                 }
             }
             C::SetBackground => {
@@ -3688,6 +3697,7 @@ fn pref_key(entry: &MenuEntry) -> Option<&'static str> {
             C::RevealInExplorer => Some("reveal"),
             C::Properties => Some("properties"),
             C::SetBackground => Some("set_background"),
+            C::FolderCover => Some("folder_cover"),
             C::ImportSettings => Some("import_settings"),
             C::ViewDetails
             | C::ViewIcons
@@ -3731,6 +3741,7 @@ const fn local_only(command: &MenuCommand) -> bool {
             | C::ExtractToFolder
             | C::ExtractHere
             | C::SetBackground
+            | C::FolderCover
             | C::ImportSettings
             | C::RevealInExplorer
             | C::OpenInNewWindow

@@ -17,14 +17,17 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use arke_core::Entry;
+use arke_core::entry::EntryKind;
 use arke_core::filetype::{
     MAX_THUMBNAIL_SOURCE, can_pdf_thumbnail, can_thumbnail, can_video_thumbnail, wants_system_icon,
     wants_type_icon,
 };
 use arke_core::loader::Loader;
 use arke_core::thumb_cache::{ThumbCache, ThumbKey};
-use arke_core::thumbs::{SOURCE_SIZES, THUMBNAIL_SIZE, Thumbnail, decode_thumbnail};
+use arke_core::thumbs::{
+    SOURCE_SIZES, THUMBNAIL_SIZE, Thumbnail, decode_design_thumbnail, decode_thumbnail,
+};
+use arke_core::{Entry, Fs};
 use gpui::{App, AppContext, Context, Entity, Global, RenderImage, Task};
 use parking_lot::Mutex;
 
@@ -43,6 +46,10 @@ const COMPRESSED_BUDGET: usize = 48 * 1024 * 1024;
 const DISK_CAP: u64 = 256 * 1024 * 1024;
 /// Time per frame for decoding compressed thumbnails on the UI thread (the rest go to the loader).
 const SYNC_DECODE: Duration = Duration::from_millis(3);
+/// The normal listing watches its own children only. Recheck visible covers for edits inside
+/// a child folder, even if the folder's own last-write time did not change.
+const FOLDER_RECHECK: Duration = Duration::from_secs(12);
+const FOLDER_CACHE_MAX: usize = 384;
 
 /// Thumbnails the background loader was asked for (tests).
 #[cfg(test)]
@@ -63,6 +70,7 @@ pub(crate) fn thumb_cache() -> &'static ThumbCache {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MediaKind {
     Thumbnail,
+    FolderPreview,
     SystemIcon,
     /// A video's thumbnail: a frame, from Windows, made in a separate process (`thumb_host.rs`).
     Video,
@@ -73,7 +81,10 @@ pub(crate) enum MediaKind {
 impl MediaKind {
     /// A picture of the content (shown like a photo), not an icon.
     pub(crate) const fn is_picture(self) -> bool {
-        matches!(self, Self::Thumbnail | Self::Video | Self::Pdf)
+        matches!(
+            self,
+            Self::Thumbnail | Self::FolderPreview | Self::Video | Self::Pdf
+        )
     }
 }
 
@@ -87,6 +98,7 @@ pub(crate) struct MediaKey {
     pub(crate) kind: MediaKind,
     /// Longest side to decode a thumbnail at; 0 for system icons.
     px: u32,
+    cover: Option<Arc<str>>,
 }
 
 /// Per extension: whether the registered icon is the file itself (so no type icon exists), as
@@ -167,6 +179,7 @@ impl MediaKey {
                 size: entry.size,
                 kind: MediaKind::SystemIcon,
                 px: 0,
+                cover: None,
             });
         }
         if let Some(key) = Self::type_icon(entry) {
@@ -190,7 +203,31 @@ impl MediaKey {
             size: entry.size,
             kind,
             px,
+            cover: None,
         })
+    }
+
+    /// A directory cover depends on both the directory entry and the saved choice.
+    pub(crate) fn folder(path: PathBuf, entry: &Entry, px: u32, cover: Option<Arc<str>>) -> Self {
+        Self {
+            path,
+            modified: entry.modified,
+            size: 0,
+            kind: MediaKind::FolderPreview,
+            px,
+            cover,
+        }
+    }
+
+    pub(crate) fn cover_file(path: PathBuf, entry: &Entry, px: u32) -> Self {
+        Self {
+            path,
+            modified: entry.modified,
+            size: entry.size,
+            kind: MediaKind::Thumbnail,
+            px,
+            cover: None,
+        }
     }
 
     /// Key for the icon Windows has for `entry`'s type ([`wants_type_icon`]): one per
@@ -205,6 +242,7 @@ impl MediaKey {
             size: 0,
             kind: MediaKind::SystemIcon,
             px: 0,
+            cover: None,
         })
     }
 
@@ -224,6 +262,7 @@ impl MediaKey {
 }
 
 enum MediaEvent {
+    FolderLoaded(MediaKey, Option<(MediaKey, Thumbnail)>),
     Loaded(MediaKey, Option<Thumbnail>),
     /// The thumbnail host couldn't be asked: nothing is kept, so the item is asked again the next
     /// time it's wanted (by then the host may start).
@@ -243,6 +282,10 @@ pub(crate) struct MediaStore {
     order: VecDeque<MediaKey>,
     bytes: usize,
     thumbs: Loader<MediaKey>,
+    folders: Loader<MediaKey>,
+    folder_checks: HashMap<MediaKey, (Instant, Option<MediaKey>)>,
+    folder_timer: Option<Task<()>>,
+    picker_wanted: Vec<MediaKey>,
     icons: Loader<MediaKey>,
     videos: Loader<MediaKey>,
     pdfs: Loader<MediaKey>,
@@ -372,12 +415,17 @@ impl MediaStore {
             Loader::new("thumbnail", 3, move |key: &MediaKey| {
                 #[cfg(test)]
                 THUMBNAIL_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let thumb = thumb_cache().load(&key.thumb_key(), || {
-                    fs.read(&key.path, MAX_THUMBNAIL_SOURCE)
-                        .ok()
-                        .and_then(|bytes| decode_thumbnail(&bytes, key.px.max(1)).ok())
-                });
+                let thumb = thumb_cache()
+                    .load(&key.thumb_key(), || decode_file_thumbnail(fs.as_ref(), key));
                 let _ = tx.send(MediaEvent::Loaded(key.clone(), thumb));
+            })
+        };
+        let folders = {
+            let fs = Arc::clone(&services.fs);
+            let tx = tx.clone();
+            Loader::new("folder-preview", 2, move |key: &MediaKey| {
+                let result = load_folder_cover(fs.as_ref(), key);
+                let _ = tx.send(MediaEvent::FolderLoaded(key.clone(), result));
             })
         };
         let icons = {
@@ -463,6 +511,10 @@ impl MediaStore {
             order: VecDeque::new(),
             bytes: 0,
             thumbs,
+            folders,
+            folder_checks: HashMap::new(),
+            folder_timer: None,
+            picker_wanted: Vec::new(),
             icons,
             videos,
             pdfs,
@@ -478,11 +530,18 @@ impl MediaStore {
 
     fn handle(&mut self, event: MediaEvent, cx: &mut Context<Self>) {
         match event {
+            MediaEvent::FolderLoaded(key, result) => {
+                self.folders.acknowledge(&key);
+                if !self.record_folder_cover(key, result, cx) {
+                    return;
+                }
+            }
             MediaEvent::Loaded(key, thumb) => {
                 // Tell the queue the result was taken (it's redone only if evicted and requested
                 // again).
                 match key.kind {
                     MediaKind::Thumbnail => self.thumbs.acknowledge(&key),
+                    MediaKind::FolderPreview => self.folders.acknowledge(&key),
                     MediaKind::SystemIcon => self.icons.acknowledge(&key),
                     MediaKind::Video => self.videos.acknowledge(&key),
                     MediaKind::Pdf => self.pdfs.acknowledge(&key),
@@ -504,6 +563,48 @@ impl MediaStore {
             }
         }
         cx.notify();
+    }
+
+    fn record_folder_cover(
+        &mut self,
+        key: MediaKey,
+        result: Option<(MediaKey, Thumbnail)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (source, image) = result.unzip();
+        let same = self
+            .folder_checks
+            .get(&key)
+            .is_some_and(|(_, old)| *old == source);
+        self.folder_checks
+            .insert(key.clone(), (Instant::now(), source));
+        if self.folder_checks.len() > FOLDER_CACHE_MAX
+            && let Some(expired) = self
+                .folder_checks
+                .iter()
+                .filter(|(candidate, _)| !self.last_wanted.contains(candidate))
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(candidate, _)| candidate.clone())
+        {
+            self.remove_image(&expired, cx);
+            self.folder_checks.remove(&expired);
+        }
+        if same && self.cache.contains_key(&key) {
+            return false;
+        }
+        let changed = image.is_some() || self.cache.get(&key).is_some_and(Option::is_some);
+        self.remove_image(&key, cx);
+        self.insert(key, image);
+        self.evict(cx);
+        changed
+    }
+
+    fn remove_image(&mut self, key: &MediaKey, cx: &mut App) {
+        self.order.retain(|existing| existing != key);
+        if let Some(Some(image)) = self.cache.remove(key) {
+            self.bytes = self.bytes.saturating_sub(image_bytes(&image));
+            drop_image_later(image, cx);
+        }
     }
 
     fn insert(&mut self, key: MediaKey, thumb: Option<Thumbnail>) {
@@ -530,6 +631,7 @@ impl MediaStore {
                 kept.push_back(key);
                 continue;
             }
+            self.folder_checks.remove(&key);
             if let Some(Some(image)) = self.cache.remove(&key) {
                 self.bytes = self.bytes.saturating_sub(image_bytes(&image));
                 // Remove from every window's GPU atlas; dropping the reference alone leaves the
@@ -573,6 +675,10 @@ impl MediaStore {
         self.order = VecDeque::new();
         self.bytes = 0;
         self.main_wanted = Vec::new();
+        self.folder_checks.clear();
+        self.folder_timer = None;
+        self.picker_wanted.clear();
+        self.folders.set_wanted(Vec::new());
         self.side_wanted = Vec::new();
         self.last_wanted = Vec::new();
     }
@@ -671,7 +777,10 @@ impl MediaStore {
             if start.elapsed() > SYNC_DECODE {
                 break;
             }
-            if !key.kind.is_picture() || self.cache.contains_key(key) {
+            if !key.kind.is_picture()
+                || key.kind == MediaKind::FolderPreview
+                || self.cache.contains_key(key)
+            {
                 continue;
             }
             if let Some(thumb) = thumb_cache()
@@ -684,6 +793,7 @@ impl MediaStore {
         }
         self.main_wanted = keys;
         self.apply_wanted();
+        self.schedule_folder_check(cx);
         // Not now: this runs while a window draws, and `drop_image` skips the window being
         // updated, so its GPU atlas would keep every freed thumbnail.
         if decoded {
@@ -701,10 +811,65 @@ impl MediaStore {
         self.apply_wanted();
     }
 
+    pub(crate) fn want_picker(&mut self, keys: Vec<MediaKey>) {
+        if keys != self.picker_wanted {
+            self.picker_wanted = keys;
+            self.apply_wanted();
+        }
+    }
+
+    /// F5 also refreshes covers whose underlying image changed in place.
+    pub(crate) fn refresh_folder_covers(&mut self, parent: &Path) {
+        for (key, (at, _)) in &mut self.folder_checks {
+            if key.path.parent() == Some(parent) {
+                *at = Instant::now().checked_sub(FOLDER_RECHECK).unwrap_or(*at);
+            }
+        }
+        self.queue_folders();
+    }
+
+    fn schedule_folder_check(&mut self, cx: &mut Context<Self>) {
+        // Headless tests drive their executor until idle; they can refresh explicitly.
+        if cfg!(test)
+            || !self
+                .main_wanted
+                .iter()
+                .any(|k| k.kind == MediaKind::FolderPreview)
+        {
+            self.folder_timer = None;
+        } else if self.folder_timer.is_none() {
+            self.folder_timer = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(FOLDER_RECHECK).await;
+                    if this.update(cx, |this, _| this.queue_folders()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    fn queue_folders(&self) {
+        let now = Instant::now();
+        let wanted =
+            self.main_wanted
+                .iter()
+                .filter(|key| {
+                    key.kind == MediaKind::FolderPreview
+                        && self.folder_checks.get(*key).is_none_or(|(at, _)| {
+                            now.saturating_duration_since(*at) >= FOLDER_RECHECK
+                        })
+                })
+                .cloned()
+                .collect();
+        self.folders.set_wanted(wanted);
+    }
+
     fn apply_wanted(&mut self) {
         let keys: Vec<MediaKey> = self
-            .main_wanted
+            .picker_wanted
             .iter()
+            .chain(self.main_wanted.iter())
             .chain(self.side_wanted.iter())
             .cloned()
             .collect();
@@ -719,6 +884,7 @@ impl MediaStore {
             }
             match key.kind {
                 MediaKind::Thumbnail => thumbs.push(key.clone()),
+                MediaKind::FolderPreview => {}
                 MediaKind::SystemIcon => icons.push(key.clone()),
                 MediaKind::Video => videos.push(key.clone()),
                 MediaKind::Pdf => pdfs.push(key.clone()),
@@ -738,7 +904,61 @@ impl MediaStore {
             }
         }
         self.last_wanted = keys;
+        self.queue_folders();
     }
+}
+
+/// True for regular local content whose image or embedded preview we can try to read.
+pub(crate) fn cover_candidate(entry: &Entry) -> bool {
+    !entry.is_hidden()
+        && (can_thumbnail(entry)
+            || (entry.kind == EntryKind::File
+                && entry.size > 0
+                && !entry.is_cloud_placeholder()
+                && matches!(entry.extension(), "psd" | "cdr")))
+}
+
+fn decode_file_thumbnail(fs: &dyn Fs, key: &MediaKey) -> Option<Thumbnail> {
+    let px = key.px.max(1);
+    match key
+        .path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some(ext @ ("psd" | "cdr")) => decode_design_thumbnail(fs.open(&key.path).ok()?, ext, px),
+        _ => decode_thumbnail(&fs.read(&key.path, MAX_THUMBNAIL_SOURCE).ok()?, px).ok(),
+    }
+}
+
+fn is_leaf(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()
+}
+
+fn load_folder_cover(fs: &dyn Fs, key: &MediaKey) -> Option<(MediaKey, Thumbnail)> {
+    let try_entry = |entry: &Entry| {
+        if !cover_candidate(entry) {
+            return None;
+        }
+        let media = MediaKey::cover_file(key.path.join(&*entry.name), entry, key.px);
+        let thumb = thumb_cache().load(&media.thumb_key(), || decode_file_thumbnail(fs, &media))?;
+        Some((media, thumb))
+    };
+    if let Some(name) = &key.cover
+        && is_leaf(name)
+        && let Ok(entry) = fs.stat(&key.path.join(&**name))
+        && let Some(thumb) = try_entry(&entry)
+    {
+        return Some(thumb);
+    }
+
+    fs.read_dir(&key.path)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| key.cover.as_deref() != Some(entry.name.as_ref()))
+        .find_map(|entry| try_entry(&entry))
 }
 
 fn image_bytes(image: &RenderImage) -> usize {
@@ -816,5 +1036,52 @@ mod dark_mono_tests {
         assert!(bytes[0] > 100);
         // The original is untouched.
         assert_eq!(icon.original().as_bytes(0).unwrap()[0], 10);
+    }
+}
+
+#[cfg(test)]
+mod folder_cover_tests {
+    use super::{MediaKey, load_folder_cover};
+    use arke_core::Fs;
+    use arke_core::fake::FakeFs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    #[test]
+    fn folder_uses_the_saved_cover_and_recovers_when_it_is_gone() {
+        let fs = FakeFs::default();
+        let path = PathBuf::from("C:/test-folder-cover");
+        fs.insert_dir(&path, Vec::new());
+        fs.add_file(&path, "damaged.png", 4);
+        fs.set_content(path.join("damaged.png"), b"oops".to_vec());
+
+        for (name, color) in [("first.png", 20), ("chosen.png", 220)] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(3, 3, image::Rgb([color, 128, 128]))
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            let bytes = bytes.into_inner();
+            fs.add_file(&path, name, bytes.len() as u64);
+            fs.set_content(path.join(name), bytes);
+        }
+
+        let entry = fs.stat(&path).unwrap();
+        let auto = MediaKey::folder(path.clone(), &entry, 96, None);
+        let chosen = MediaKey::folder(path.clone(), &entry, 96, Some(Arc::from("chosen.png")));
+        assert_eq!(
+            load_folder_cover(&fs, &auto).unwrap().0.path,
+            path.join("first.png")
+        );
+        assert_eq!(
+            load_folder_cover(&fs, &chosen).unwrap().0.path,
+            path.join("chosen.png")
+        );
+        fs.remove(&path, "chosen.png");
+        assert_eq!(
+            load_folder_cover(&fs, &chosen).unwrap().0.path,
+            path.join("first.png")
+        );
+        fs.remove(&path, "first.png");
+        assert!(load_folder_cover(&fs, &chosen).is_none());
     }
 }

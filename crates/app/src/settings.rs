@@ -624,6 +624,9 @@ pub(crate) struct Settings {
     pub(crate) show_extensions: bool,
     /// Thumbnails for images in grid view; type icons when off.
     pub(crate) show_thumbnails: bool,
+    /// Folder cover overrides: normalized folder path to the name of a direct child.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) folder_covers: std::collections::BTreeMap<String, String>,
     /// Thumbnails on network locations too. Reads images from the server, off by default.
     pub(crate) network_thumbnails: bool,
     /// Default sort for new tabs; changes also apply to tabs that have not picked their own sort.
@@ -839,6 +842,7 @@ impl Default for Settings {
             start_location: StartLocation::default(),
             show_extensions: true,
             show_thumbnails: true,
+            folder_covers: std::collections::BTreeMap::new(),
             network_thumbnails: false,
             sort_by: SortBy::default(),
             sort_descending: false,
@@ -1268,6 +1272,9 @@ impl SettingsStore {
         for path in self.settings.recent.iter().rev() {
             loaded.remember(path);
         }
+        loaded
+            .folder_covers
+            .append(&mut self.settings.folder_covers);
         let merged = loaded != file;
         self.settings = loaded;
         cx.notify();
