@@ -217,3 +217,31 @@ fn cdr_large_view_uses_the_thumbnail_if_the_page_is_blank() {
         );
     }
 }
+
+#[test]
+fn cdr_preview_can_skip_embedded_images_below_the_quality_requirement() {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (path, width) in [
+        ("previews/page1.png", 512),
+        ("metadata/thumbnails/thumbnail.png", 1200),
+    ] {
+        let mut image = RgbaImage::from_pixel(width, width / 2, Rgba([255; 4]));
+        image.put_pixel(0, 0, Rgba(PIXEL));
+        let mut png = Cursor::new(Vec::new());
+        image.write_to(&mut png, ImageFormat::Png).unwrap();
+        zip.start_file(path, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(png.get_ref()).unwrap();
+    }
+    let file = zip.finish().unwrap().into_inner();
+    let preview = arke_core::thumbs::decode_cdr_preview(Cursor::new(&file), 4096, |thumb| {
+        thumb.width >= 1024 && thumb.has_visible_detail()
+    })
+    .unwrap();
+    assert_eq!((preview.width, preview.height), (1200, 600));
+    assert!(
+        arke_core::thumbs::decode_cdr_preview(Cursor::new(&file), 4096, |thumb| thumb.width
+            >= 2048)
+        .is_none()
+    );
+}

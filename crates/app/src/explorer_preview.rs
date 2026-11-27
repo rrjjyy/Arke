@@ -165,6 +165,7 @@ pub(crate) enum PreviewBody {
         height: u32,
         /// Capture info (photos only)
         info: Option<PhotoInfo>,
+        cdr_vector: Option<Arc<crate::design_preview::CdrVector>>,
     },
     /// Text and code: lines with highlight ranges
     Text {
@@ -225,6 +226,7 @@ pub(crate) enum PreviewData {
         height: u32,
         /// Capture info (photos only)
         info: Option<PhotoInfo>,
+        cdr_vector: Option<Arc<crate::design_preview::CdrVector>>,
     },
     Text {
         lines: Vec<CodeLine>,
@@ -543,17 +545,31 @@ pub(crate) fn raster_svg(
     bytes: &[u8],
     max_side: u32,
 ) -> Option<Arc<RenderImage>> {
+    let parsed = parse_preview_svg(renderer, bytes)?;
+    raster_parsed_svg(renderer, &parsed, max_side)
+}
+
+pub(crate) fn parse_preview_svg(
+    renderer: &gpui::SvgRenderer,
+    bytes: &[u8],
+) -> Option<gpui::ParsedSvg> {
+    svg_is_self_contained(bytes)
+        .then(|| renderer.parse_svg(bytes).ok())
+        .flatten()
+}
+
+pub(crate) fn raster_parsed_svg(
+    renderer: &gpui::SvgRenderer,
+    parsed: &gpui::ParsedSvg,
+    max_side: u32,
+) -> Option<Arc<RenderImage>> {
     use gpui::{DevicePixels, SvgSize};
-    if !svg_is_self_contained(bytes) {
-        return None;
-    }
-    let parsed = renderer.parse_svg(bytes).ok()?;
     let (width, height) = parsed.dimensions();
     let scale = max_side as f32 / width.max(height);
     let device = |v: f32| DevicePixels((v * scale).round().max(1.) as i32);
     renderer
         .render_parsed(
-            &parsed,
+            parsed,
             SvgSize::ExactSize(gpui::size(device(width), device(height))),
         )
         .ok()
@@ -575,6 +591,7 @@ fn load_svg(fs: &dyn Fs, renderer: &gpui::SvgRenderer, path: &Path, size: u64) -
         height: u32::try_from(rendered_size.height.0).unwrap_or(1),
         image,
         info: None,
+        cdr_vector: None,
     }
 }
 
@@ -640,12 +657,26 @@ fn load(
     show_hidden: bool,
     sort: arke_core::SortSpec,
     pdf_target: (u32, u32),
+    cdr_target: (u32, u32),
     svg: &gpui::SvgRenderer,
 ) -> PreviewData {
     let kind = file_kind(entry);
     let size = entry.size;
     if entry.is_dir_like() {
         return load_folder(fs, path, show_hidden, sort);
+    }
+    if arke_core::filetype::can_design_thumbnail(entry) && entry.extension() == "cdr" {
+        let Some((image, vector)) = crate::design_preview::load_cdr(fs, path, cdr_target) else {
+            return PreviewData::Unreadable(t!("preview.cdr_no_high_res").into_owned());
+        };
+        let size = image.size(0);
+        return PreviewData::Image {
+            image,
+            width: size.width.0 as u32,
+            height: size.height.0 as u32,
+            info: None,
+            cdr_vector: vector.map(Arc::new),
+        };
     }
     if arke_core::filetype::can_design_thumbnail(entry) {
         return crate::design_preview::render(fs, shell, path, entry.extension(), 3072, true)
@@ -656,6 +687,7 @@ fn load(
                     width,
                     height,
                     info: None,
+                    cdr_vector: None,
                 })
             })
             .unwrap_or_else(|| {
@@ -709,6 +741,7 @@ fn load(
                         width: photo.width,
                         height: photo.height,
                         info: photo.info,
+                        cdr_vector: None,
                     },
                 ),
                 Err(_) => PreviewData::Nothing,
@@ -728,6 +761,7 @@ fn load(
                     width,
                     height,
                     info: None,
+                    cdr_vector: None,
                 })
             })
             .unwrap_or(PreviewData::Nothing),
@@ -889,6 +923,11 @@ impl Explorer {
         let shell = Arc::clone(&self.services.shell);
         let tx = self.events_tx.clone();
         let svg = cx.svg_renderer();
+        let stage = self.look_area();
+        let cdr_target = (
+            (f32::from(stage.width) * self.ui_scale).ceil() as u32,
+            (f32::from(stage.height) * self.ui_scale).ceil() as u32,
+        );
         self.preview_task = Some(cx.spawn(async move |this, cx| {
             if !PREVIEW_DELAY.is_zero() {
                 cx.background_executor().timer(PREVIEW_DELAY).await;
@@ -919,6 +958,7 @@ impl Explorer {
                     show_hidden,
                     sort,
                     pdf_target,
+                    cdr_target,
                     &svg,
                 );
                 let _ = tx.send(AppEvent::Preview { generation, data });
@@ -985,11 +1025,13 @@ impl Explorer {
                     width,
                     height,
                     info,
+                    cdr_vector,
                 } => PreviewBody::Image {
                     image,
                     width,
                     height,
                     info,
+                    cdr_vector,
                 },
                 PreviewData::Text { lines, encoding } => PreviewBody::Text {
                     lines: Arc::new(lines),
@@ -3434,6 +3476,7 @@ pub(crate) struct Zoom {
     /// Full-resolution image (long side up to [`ZOOM_SIDE`]); until loaded, the preview image is
     /// scaled up
     full: Option<Arc<RenderImage>>,
+    cdr_render_started: bool,
     generation: u64,
     /// Image top-left relative to the image area's top-left
     pan: Point<Pixels>,
@@ -3451,6 +3494,7 @@ impl Default for Zoom {
             on: false,
             scale: 0.,
             full: None,
+            cdr_render_started: false,
             generation: 0,
             pan: Point::default(),
             press: None,
@@ -3590,6 +3634,7 @@ impl Explorer {
             crate::media::drop_image_later(image, cx);
         }
         self.zoom.on = false;
+        self.zoom.cdr_render_started = false;
         self.zoom.press = None;
         self.zoom.generation += 1;
     }
@@ -3601,7 +3646,10 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         match image {
-            Some(image) if generation == self.zoom.generation && self.zoom.on => {
+            Some(image)
+                if generation == self.zoom.generation
+                    && (self.zoom.on || self.zoom.cdr_render_started) =>
+            {
                 if let Some(old) = self.zoom.full.replace(image) {
                     crate::media::drop_image_later(old, cx);
                 }
@@ -3615,14 +3663,13 @@ impl Explorer {
     /// Click toggles fit and actual size. When zooming in, the clicked point stays centered.
     fn toggle_zoom(&mut self, at: Point<Pixels>, scale: f32, cx: &mut Context<Self>) {
         let Some(Preview {
-            path,
             body: PreviewBody::Image { width, height, .. },
             ..
         }) = &self.preview
         else {
             return;
         };
-        let (width, height, path) = (*width, *height, path.clone());
+        let (width, height) = (*width, *height);
         if self.zoom.on {
             self.zoom.on = false;
             cx.notify();
@@ -3640,7 +3687,7 @@ impl Explorer {
         self.zoom.pan = clamp_pan(pan, content, view.size);
         self.zoom.on = true;
         self.zoom.scale = 1.;
-        self.load_full_image(path, width, height);
+        self.load_full_image();
         cx.notify();
     }
 
@@ -3648,14 +3695,20 @@ impl Explorer {
     /// under the pointer `at` in place. Zooming out past fit-to-window goes back to fit.
     fn wheel_zoom(&mut self, at: Point<Pixels>, notches: f32, scale: f32, cx: &mut Context<Self>) {
         let Some(Preview {
-            path,
-            body: PreviewBody::Image { width, height, .. },
+            entry,
+            body:
+                PreviewBody::Image {
+                    width,
+                    height,
+                    cdr_vector,
+                    ..
+                },
             ..
         }) = &self.preview
         else {
             return;
         };
-        let (width, height, path) = (*width, *height, path.clone());
+        let (width, height) = (*width, *height);
         let view = self.zoom.view.get();
         if view.size.width <= px(0.) || notches == 0. {
             return;
@@ -3674,7 +3727,15 @@ impl Explorer {
         } else {
             (fit_scale, fit.origin)
         };
-        let next = (current * ZOOM_STEP.powf(notches)).min(ZOOM_MAX);
+        let limit = if cdr_vector.is_some() {
+            ZOOM_SIDE as f32 / width.max(height) as f32
+        } else if entry.extension() == "cdr" {
+            // The embedded raster already provides all of the available detail.
+            1.
+        } else {
+            ZOOM_MAX
+        };
+        let next = (current * ZOOM_STEP.powf(notches)).min(limit);
         if next <= fit_scale {
             self.zoom.on = false;
             cx.notify();
@@ -3692,25 +3753,50 @@ impl Explorer {
         self.zoom.pan = clamp_pan(pan, content, view.size);
         self.zoom.scale = next;
         self.zoom.on = true;
-        self.load_full_image(path, width, height);
+        self.load_full_image();
         cx.notify();
     }
 
-    /// The preview image is at most `IMAGE_SIDE` on the long side; when zoomed, load a sharp one
-    /// in the background if the original is larger.
-    fn load_full_image(&mut self, path: PathBuf, width: u32, height: u32) {
-        let extension = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or_default();
+    /// While zooming, load the original pixels or rerasterize the CDR page on a background thread.
+    fn load_full_image(&mut self) {
+        let Some(Preview {
+            path,
+            entry,
+            body:
+                PreviewBody::Image {
+                    width,
+                    height,
+                    cdr_vector,
+                    ..
+                },
+        }) = &self.preview
+        else {
+            return;
+        };
+        if let Some(vector) = cdr_vector {
+            // The current raster already covers any zoom up to actual size.
+            if self.zoom.scale >= 1. && !self.zoom.cdr_render_started {
+                self.zoom.cdr_render_started = true;
+                self.zoom.generation += 1;
+                let generation = self.zoom.generation;
+                let vector = Arc::clone(vector);
+                let tx = self.events_tx.clone();
+                spawn_thread("zoom-cdr", move || {
+                    let image = vector.render(ZOOM_SIDE);
+                    let _ = tx.send(AppEvent::ZoomImage { generation, image });
+                });
+            }
+            return;
+        }
         if self.zoom.full.is_none()
-            && width.max(height) > IMAGE_SIDE
-            && !arke_core::filetype::is_design_extension(&extension.to_ascii_lowercase())
+            && (*width).max(*height) > IMAGE_SIDE
+            && !arke_core::filetype::is_design_extension(entry.extension())
         {
             self.zoom.generation += 1;
             let generation = self.zoom.generation;
             let fs = Arc::clone(&self.services.fs);
             let tx = self.events_tx.clone();
+            let path = path.clone();
             spawn_thread("zoom-image", move || {
                 let image = fs
                     .read(&path, arke_core::filetype::MAX_THUMBNAIL_SOURCE)

@@ -22,16 +22,25 @@ pub fn decode_design_thumbnail(
     file.rewind().ok()?;
     match extension {
         "psd" | "psb" => psd_preview(&mut file, max_side),
-        "cdr" => {
-            let magic = read::<4>(&mut file)?;
-            file.rewind().ok()?;
-            match &magic {
-                b"PK\x03\x04" => cdr_package(file, max_side),
-                b"RIFF" => cdr_riff(file, max_side),
-                _ => None,
-            }
-        }
+        "cdr" => decode_cdr_preview(file, max_side, |_| true),
         "eps" | "ps" | "ai" => eps_preview(file, max_side),
+        _ => None,
+    }
+}
+
+/// Reads a CDR preview that meets the caller's image requirements. Rejected images do not
+/// prevent another embedded image from being considered.
+pub fn decode_cdr_preview(
+    mut file: impl Read + Seek,
+    max_side: u32,
+    accept: impl Fn(&Thumbnail) -> bool,
+) -> Option<Thumbnail> {
+    file.rewind().ok()?;
+    let magic = read::<4>(&mut file)?;
+    file.rewind().ok()?;
+    match &magic {
+        b"PK\x03\x04" => cdr_package(file, max_side, accept),
+        b"RIFF" => cdr_riff(file, max_side).filter(accept),
         _ => None,
     }
 }
@@ -166,7 +175,11 @@ fn psd_resource(file: &mut impl Read, size: u64, bgr: bool, max_side: u32) -> Op
     })
 }
 
-fn cdr_package(file: impl Read + Seek, max_side: u32) -> Option<Thumbnail> {
+fn cdr_package(
+    file: impl Read + Seek,
+    max_side: u32,
+    accept: impl Fn(&Thumbnail) -> bool,
+) -> Option<Thumbnail> {
     let mut zip = zip::ZipArchive::new(file).ok()?;
     if zip.len() > MAX_BLOCKS {
         return None;
@@ -191,7 +204,9 @@ fn cdr_package(file: impl Read + Seek, max_side: u32) -> Option<Thumbnail> {
         if data.len() as u64 > MAX_PREVIEW {
             return None;
         }
-        decode_preview(&data, max_side).filter(Thumbnail::has_visible_pixels)
+        decode_preview(&data, max_side)
+            .filter(Thumbnail::has_visible_pixels)
+            .filter(&accept)
     };
     // An empty but opaque first page can hide a usable thumbnail.
     let mut solid = None;

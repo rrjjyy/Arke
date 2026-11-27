@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use arke_core::Fs;
 use arke_core::fs::ReadSeek;
-use arke_core::thumbs::{Thumbnail, decode_design_thumbnail, decode_psd_composite};
+use arke_core::thumbs::{
+    Thumbnail, decode_cdr_preview, decode_design_thumbnail, decode_psd_composite,
+};
+use gpui::{ParsedSvg, RenderImage, SvgRenderer};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
@@ -43,15 +46,14 @@ pub(crate) fn render(
     match extension {
         "cdr" => {
             let stored = embedded(&mut source).filter(Thumbnail::has_visible_pixels);
-            // CorelDRAW's own preview may contain artwork the vector converter cannot draw.
             if stored
                 .as_ref()
-                .is_some_and(|t| large || t.width.max(t.height) >= side)
+                .is_some_and(|t| t.width.max(t.height) >= side)
             {
                 return stored;
             }
             render_cdr(source.as_mut(), side)
-                .filter(|t| t.has_visible_pixels() && (stored.is_none() || t.has_visible_detail()))
+                .and_then(|(image, _)| crate::media::thumbnail_of(&image))
                 .or(stored)
         }
         "psd" | "psb" => {
@@ -82,48 +84,111 @@ fn tool(relative: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn render_cdr(source: &mut dyn ReadSeek, side: u32) -> Option<Thumbnail> {
-    static SVG: LazyLock<gpui::SvgRenderer> =
-        LazyLock::new(|| gpui::SvgRenderer::new(Arc::new(())));
+static CDR_SVG: LazyLock<SvgRenderer> = LazyLock::new(|| SvgRenderer::new(Arc::new(())));
+const CDR_PAGE_LIMIT: usize = 16;
+const CDR_PROBE_SIDE: u32 = 512;
+const CDR_MIN_EMBEDDED_SIDE: u32 = 1024;
+const CDR_EMBEDDED_SIDE: u32 = 4096;
+
+pub(crate) struct CdrVector(ParsedSvg);
+
+impl CdrVector {
+    pub(crate) fn render(&self, side: u32) -> Option<Arc<RenderImage>> {
+        crate::explorer::raster_parsed_svg(&CDR_SVG, &self.0, side)
+    }
+
+    fn has_artwork(&self) -> bool {
+        self.render(CDR_PROBE_SIDE)
+            .and_then(|image| crate::media::thumbnail_of(&image))
+            .is_some_and(|thumb| thumb.has_visible_detail())
+    }
+}
+
+/// Render artwork from the original document. Embedded pixels must already be large enough to
+/// fill the fitted preview without upscaling and must contain visible detail.
+pub(crate) fn load_cdr(
+    fs: &dyn Fs,
+    path: &Path,
+    target: (u32, u32),
+) -> Option<(Arc<RenderImage>, Option<CdrVector>)> {
+    let mut source = fs.open(path).ok()?;
+    let side = target.0.max(target.1).clamp(1600, 3072);
+    if let Some((image, vector)) = render_cdr(source.as_mut(), side) {
+        return Some((image, Some(vector)));
+    }
+    let thumb = decode_cdr_preview(&mut source, CDR_EMBEDDED_SIDE, |thumb| {
+        cdr_embedded_fits(thumb, target)
+    })?;
+    crate::media::to_render_image(thumb).map(|image| (image, None))
+}
+
+fn cdr_embedded_fits(thumb: &Thumbnail, target: (u32, u32)) -> bool {
+    thumb.width.max(thumb.height) >= CDR_MIN_EMBEDDED_SIDE
+        && (thumb.width >= target.0 || thumb.height >= target.1)
+        && thumb.has_visible_detail()
+}
+
+fn render_cdr(source: &mut dyn ReadSeek, side: u32) -> Option<(Arc<RenderImage>, CdrVector)> {
     let mut command = Command::new(tool("cdr/cdr2xhtml.exe")?);
     let dir = WorkDir::new()?;
     stage(source, &dir.0.join("source.cdr"), 0, None)?;
     let out = dir.0.join("pages.xhtml");
     command.arg("source.cdr").stdout(File::create(&out).ok()?);
     run(&mut command, &dir, &out)?;
-    let bytes = fs::read(out).ok()?;
-    let svg = first_svg(&bytes)?;
-    crate::explorer::raster_svg(&SVG, &svg, side)
-        .and_then(|image| crate::media::thumbnail_of(&image))
+    let document = fs::read_to_string(out).ok()?;
+    render_cdr_pages(&document, side)
 }
 
-/// libcdr emits multiple SVG pages inside one XHTML document.
-fn first_svg(bytes: &[u8]) -> Option<Vec<u8>> {
-    let bytes = std::str::from_utf8(bytes).ok()?;
-    for (open, close) in [("<svg:svg", "</svg:svg>"), ("<svg", "</svg>")] {
-        let Some((_, page)) = bytes.split_once(open) else {
-            continue;
-        };
-        let (page, _) = page.split_once(close)?;
-        let (header, content) = page.split_once('>')?;
-        let mut svg = String::with_capacity(page.len() + 160);
-        svg.push_str(open);
-        if open == "<svg:svg" && !header.contains("xmlns:svg") {
-            svg.push_str(r#" xmlns:svg="http://www.w3.org/2000/svg""#);
+fn render_cdr_pages(document: &str, side: u32) -> Option<(Arc<RenderImage>, CdrVector)> {
+    cdr_pages(document).take(CDR_PAGE_LIMIT).find_map(|svg| {
+        let vector = CdrVector(crate::explorer::parse_preview_svg(
+            &CDR_SVG,
+            svg.as_bytes(),
+        )?);
+        if !vector.has_artwork() {
+            return None;
         }
-        if open == "<svg" && !header.contains("xmlns=") {
-            svg.push_str(r#" xmlns="http://www.w3.org/2000/svg""#);
+        Some((vector.render(side)?, vector))
+    })
+}
+
+/// libcdr emits one standalone SVG fragment per page inside XHTML. Copy declarations inherited
+/// from the wrapper to each SVG fragment before parsing.
+fn cdr_pages(document: &str) -> impl Iterator<Item = String> + '_ {
+    let (open, close) = if document.contains("<svg:svg") {
+        ("<svg:svg", "</svg:svg>")
+    } else {
+        ("<svg", "</svg>")
+    };
+    let mut rest = document;
+    std::iter::from_fn(move || {
+        while let Some((_, tail)) = rest.split_once(open) {
+            rest = tail;
+            if !tail.starts_with(|c: char| c == '>' || c.is_ascii_whitespace()) {
+                continue;
+            }
+            let (page, next) = tail.split_once(close)?;
+            rest = next;
+            let (header, content) = page.split_once('>')?;
+            let mut svg = String::with_capacity(page.len() + 160);
+            svg.push_str(open);
+            if open == "<svg:svg" && !header.contains("xmlns:svg") {
+                svg.push_str(r#" xmlns:svg="http://www.w3.org/2000/svg""#);
+            }
+            if open == "<svg" && !header.contains("xmlns=") {
+                svg.push_str(r#" xmlns="http://www.w3.org/2000/svg""#);
+            }
+            if !header.contains("xmlns:xlink") {
+                svg.push_str(r#" xmlns:xlink="http://www.w3.org/1999/xlink""#);
+            }
+            svg.push_str(header);
+            svg.push('>');
+            svg.push_str(content);
+            svg.push_str(close);
+            return Some(svg);
         }
-        if !header.contains("xmlns:xlink") {
-            svg.push_str(r#" xmlns:xlink="http://www.w3.org/1999/xlink""#);
-        }
-        svg.push_str(header);
-        svg.push('>');
-        svg.push_str(content);
-        svg.push_str(close);
-        return Some(svg.into_bytes());
-    }
-    None
+        None
+    })
 }
 
 fn render_print_document(
@@ -289,5 +354,51 @@ impl WorkDir {
 impl Drop for WorkDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_blank_cdr_pages_and_rerenders_the_artwork_at_zoom_size() -> anyhow::Result<()> {
+        let document = r#"<html><body>
+            <svg:svg width="200" height="100"></svg:svg>
+            <svg:svg width="100" height="200">
+                <svg:rect width="100" height="200" fill="white"/>
+            </svg:svg>
+            <svg:svg width="200" height="100">
+                <svg:rect x="25" y="20" width="150" height="60" fill="red"/>
+            </svg:svg></body></html>"#;
+        let (fit, vector) = render_cdr_pages(document, 1600)
+            .ok_or_else(|| anyhow::anyhow!("the third page has artwork"))?;
+        let zoom = vector
+            .render(4096)
+            .ok_or_else(|| anyhow::anyhow!("the saved page can be rasterized again"))?;
+        assert_eq!((fit.size(0).width.0, fit.size(0).height.0), (1600, 800));
+        assert_eq!((zoom.size(0).width.0, zoom.size(0).height.0), (4096, 2048));
+        let pixels = crate::media::thumbnail_of(&zoom)
+            .ok_or_else(|| anyhow::anyhow!("zoom image has pixels"))?;
+        let center = (pixels.height / 2 * pixels.width + pixels.width / 2) as usize * 4;
+        assert_eq!(&pixels.rgba[center..center + 4], &[255, 0, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_cdr_image_must_fit_at_native_resolution() {
+        let mut thumb = Thumbnail {
+            width: 512,
+            height: 256,
+            rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+        };
+        assert!(!cdr_embedded_fits(&thumb, (480, 400)));
+        thumb.width = 1200;
+        thumb.height = 600;
+        assert!(!cdr_embedded_fits(&thumb, (1400, 800)));
+        assert!(cdr_embedded_fits(&thumb, (1200, 800)));
+        assert!(cdr_embedded_fits(&thumb, (1400, 600)));
+        thumb.rgba.fill(255);
+        assert!(!cdr_embedded_fits(&thumb, (1200, 800)));
     }
 }

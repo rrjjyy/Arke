@@ -8631,6 +8631,14 @@ cloud.not_synced:
   ja: まだ同期されていないか、同期クライアントで問題が報告されました
 
 # ─── PDF preview
+preview.cdr_no_high_res:
+  en: "A high-resolution preview is unavailable for this CDR file."
+  zh-TW: "此 CDR 檔案暫無高解析度預覽。"
+  zh-CN: "此 CDR 文件暂无高清预览。"
+  de: Für diese CDR-Datei ist keine hochauflösende Vorschau verfügbar.
+  es: Este archivo CDR no tiene vista previa de alta resolución.
+  pt-BR: Este arquivo CDR não possui uma visualização em alta resolução.
+  ja: この CDR ファイルの高解像度プレビューは利用できません。
 preview.design_unreadable:
   en: "No readable preview is available for this design file."
   zh-TW: "找不到可讀取的設計檔案預覽。"

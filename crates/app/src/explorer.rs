@@ -71,7 +71,7 @@ pub(crate) mod ops;
 mod path_bar;
 #[path = "explorer_preview.rs"]
 mod preview;
-pub(crate) use preview::raster_svg;
+pub(crate) use preview::{parse_preview_svg, raster_parsed_svg};
 #[path = "explorer_scope.rs"]
 pub(crate) mod scope;
 #[path = "explorer_shelf.rs"]
