@@ -836,6 +836,14 @@ view.icon_size:
   es: Tamaño de iconos
   pt-BR: Tamanho do ícone
   ja: アイコンのサイズ
+view.icon_padding:
+  en: Icon padding
+  zh-TW: 圖示留白
+  zh-CN: 图标留白
+  de: Symbol-Innenabstand
+  es: Margen de los iconos
+  pt-BR: Margem dos ícones
+  ja: アイコンの余白
 view.icon_px:
   en: "%{px} px"
   zh-TW: "%{px} px"

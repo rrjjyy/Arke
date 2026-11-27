@@ -98,7 +98,7 @@ pub(crate) use dnd::{
     DragPreview, DraggedFiles, DraggingOutside, PendingDragOut, RightDrag, ShelfDrag, accepts_drop,
     drop_external_into, drop_into, hold_temp_drop, new_drop_folder, report_drop_target, stop_drag,
 };
-pub(crate) use icons::IconSize;
+pub(crate) use icons::{IconPadding, IconSize};
 pub(crate) use layout::{SharedPreview, shared_preview};
 pub(crate) use menu::{
     app_name, menu_open_with_found, open_with_list, pin_is_submenu, set_open_with,
@@ -834,6 +834,8 @@ pub(crate) struct Explorer {
     pub(crate) view_mode: ViewMode,
     /// Icon size of the Icons view (`explorer_icons.rs`), remembered per folder with the view.
     pub(crate) icon_size: IconSize,
+    /// Extra padding around grid icons, shared by all tabs.
+    icon_padding: icons::IconPadding,
     /// The grid's column count is about to change (new icon size or view): scroll the cursor back
     /// into view once the new count is known.
     recenter_grid: bool,
@@ -847,8 +849,9 @@ pub(crate) struct Explorer {
     sort_options_open: bool,
     /// The sort flyout was just closed and is fading out.
     pub(crate) closing_sort_options: Option<crate::motion::Leaving<()>>,
-    /// Its icon size slider is being dragged.
+    /// Mouse capture state for each slider, kept across flyout redraws.
     icon_slider_drag: std::rc::Rc<std::cell::Cell<bool>>,
+    icon_padding_drag: std::rc::Rc<std::cell::Cell<bool>>,
     /// Display scale at the last render, for thumbnail decode sizes.
     ui_scale: f32,
     /// Details view tree: expanded folders and their listings (`explorer_tree.rs`).
@@ -1204,6 +1207,7 @@ impl Explorer {
                 defaults.1
             },
             icon_size: IconSize::default(),
+            icon_padding: settings.read(cx).settings.icon_padding,
             recenter_grid: false,
             zoom_accum: 0.,
             view_options_open: false,
@@ -1211,6 +1215,7 @@ impl Explorer {
             sort_options_open: false,
             closing_sort_options: None,
             icon_slider_drag: std::rc::Rc::default(),
+            icon_padding_drag: std::rc::Rc::default(),
             ui_scale: 1.,
             tree: tree::Tree::new(settings.read(cx).settings.details_tree),
             grid_cols: 1,
@@ -3230,6 +3235,10 @@ impl Explorer {
         self.preview_pane = settings.preview_pane;
         self.show_extensions = settings.show_extensions;
         self.show_checkboxes = settings.show_checkboxes;
+        if self.icon_padding != settings.icon_padding {
+            self.icon_padding = settings.icon_padding;
+            self.recenter_grid = self.view_mode == ViewMode::Icons;
+        }
         if self.group_rows != settings.group_rows {
             self.group_rows = settings.group_rows;
             self.ensure_sorted(cx);

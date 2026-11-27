@@ -308,53 +308,15 @@ scaled!(col_extension, 72.);
 scaled!(col_attributes, 64.);
 scaled!(col_link_target, 240.);
 scaled!(col_location, 260.);
-/// One icon size of the grid: cell size, the area a thumbnail fills, and the kind icon drawn when
-/// there is no thumbnail.
+/// Tile geometry for the selected icon size and padding, at the current interface scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Tile {
     pub(crate) w: Pixels,
     pub(crate) h: Pixels,
     pub(crate) image: Pixels,
-    pub(crate) icon: Pixels,
+    pub(crate) padding: Pixels,
 }
 
-// Height is the image area plus two lines of 12 px file name plus padding (52); both lines must
-// fit. Width leaves the name 28 px more than the image, with a floor so short names still fit.
-/// Small icons.
-pub(crate) const TILE_SMALL: Tile = Tile {
-    w: px(84.),
-    h: px(100.),
-    image: px(48.),
-    icon: px(40.),
-};
-/// Medium icons.
-pub(crate) const TILE_MEDIUM: Tile = Tile {
-    w: px(96.),
-    h: px(116.),
-    image: px(64.),
-    icon: px(48.),
-};
-/// Large icons (the default).
-pub(crate) const TILE_LARGE: Tile = Tile {
-    w: px(116.),
-    h: px(140.),
-    image: px(88.),
-    icon: px(64.),
-};
-/// Extra large icons.
-pub(crate) const TILE_XL: Tile = Tile {
-    w: px(220.),
-    h: px(244.),
-    image: px(192.),
-    icon: px(128.),
-};
-/// The largest icons, past extra large (slider or Ctrl+wheel only).
-pub(crate) const TILE_LARGEST: Tile = Tile {
-    w: px(284.),
-    h: px(308.),
-    image: px(256.),
-    icon: px(160.),
-};
 // Details view tree: indent per nesting level and the expand chevron's box.
 scaled!(tree_indent, 18.);
 scaled!(tree_chevron, 16.);

@@ -3,13 +3,12 @@
 //! layout flyout, it gathers everything about how the folder is shown:
 //!
 //! - the layout (Details, Icons, Columns);
-//! - Icons: the icon size slider, any size from small to 256 px (`explorer_icons.rs`);
+//! - Icons: separate sliders for icon size and padding (`explorer_icons.rs`);
 //!   Details: row density (not in split panes, which always use compact rows);
 //! - switches for grouping, the Details tree, hidden items and file name extensions. They are the
 //!   same settings as in Settings, so every tab follows.
 //!
-//! Clicking outside or Esc closes it. Nothing here takes focus away from the list, so the keyboard
-//! keeps working while it is open.
+//! Clicking outside or Esc closes it. Opening the flyout leaves focus in the list.
 
 use std::rc::Rc;
 
@@ -20,10 +19,11 @@ use gpui::{
 use rust_i18n::t;
 
 use super::toolbar::ToolbarStop as _;
-use super::{Explorer, IconSize, ViewColumns, ViewDetails, ViewMode};
+use super::{Explorer, IconPadding, IconSize, ViewColumns, ViewDetails, ViewMode};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
-use crate::settings::{Density, Settings};
+use crate::keynav::KeyStop;
+use crate::settings::{Density, Settings, SettingsStore};
 use crate::theme;
 use crate::workspace::TooltipBelowExt as _;
 
@@ -53,6 +53,8 @@ impl Explorer {
         if !std::mem::take(&mut self.view_options_open) {
             return false;
         }
+        self.icon_slider_drag.set(false);
+        self.icon_padding_drag.set(false);
         crate::motion::Leaving::start(self, (), |this| &mut this.closing_view_options, cx);
         cx.notify();
         true
@@ -273,6 +275,7 @@ impl Explorer {
             .child(section_label(t!("view.layout")))
             .child(layouts)
             .children(size_block)
+            .children((mode == ViewMode::Icons).then(|| self.icon_padding_block()))
             .child(div().my(theme::s_4()).h(px(1.)).bg(theme::line()))
             .children(toggles)
     }
@@ -295,19 +298,7 @@ impl Explorer {
             .flex()
             .flex_col()
             .pt(theme::s_8())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px(theme::s_8())
-                    .child(div().flex_1().child(t!("view.icon_size").into_owned()))
-                    .child(
-                        div()
-                            .text_size(theme::fs_12())
-                            .text_color(theme::text_muted())
-                            .child(self.icon_size.label().into_owned()),
-                    ),
-            )
+            .child(slider_label(t!("view.icon_size"), self.icon_size.label()))
             .child(
                 div()
                     .id("vo-icon-size")
@@ -330,6 +321,85 @@ impl Explorer {
             )
             .into_any_element()
     }
+
+    fn icon_padding_block(&self) -> AnyElement {
+        let padding = self.icon_padding;
+        let value = u8::from(padding);
+        div()
+            .flex()
+            .flex_col()
+            .child(slider_label(
+                t!("view.icon_padding"),
+                t!("view.icon_px", px = value),
+            ))
+            .child(
+                div()
+                    .id("vo-icon-padding")
+                    .debug_selector(|| "vo-icon-padding".to_owned())
+                    .a11y(gpui::Role::Slider, t!("view.icon_padding"))
+                    .a11y_node(move |node| {
+                        node.set_numeric_value(f64::from(value));
+                        node.set_min_numeric_value(f64::from(IconPadding::MIN));
+                        node.set_max_numeric_value(f64::from(IconPadding::MAX));
+                        node.set_numeric_value_step(1.);
+                    })
+                    .key_stop()
+                    .on_key_down(move |event: &gpui::KeyDownEvent, _, cx| {
+                        if event.keystroke.modifiers.modified() {
+                            return;
+                        }
+                        let value = i32::from(value);
+                        let new = match event.keystroke.key.as_str() {
+                            "left" | "down" => value - 1,
+                            "right" | "up" => value + 1,
+                            "pagedown" => value - 8,
+                            "pageup" => value + 8,
+                            "home" => i32::from(IconPadding::MIN),
+                            "end" => i32::from(IconPadding::MAX),
+                            _ => return,
+                        };
+                        cx.stop_propagation();
+                        set_icon_padding(IconPadding::from(new), cx);
+                    })
+                    .flex()
+                    .items_center()
+                    .pl(theme::s_8() + theme::icon_sm() + theme::s_8())
+                    .pr(theme::s_8() + theme::icon() + theme::s_8())
+                    .child(
+                        crate::slider::slider(
+                            padding.fraction(),
+                            Rc::clone(&self.icon_padding_drag),
+                            Rc::new(|fraction, _, cx| {
+                                SettingsStore::global(cx).update(cx, |store, cx| {
+                                    store
+                                        .set_icon_padding(IconPadding::from_fraction(fraction), cx);
+                                });
+                            }),
+                        )
+                        .flex_1()
+                        .min_w_0(),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn set_icon_padding(padding: IconPadding, cx: &mut App) {
+    SettingsStore::global(cx).update(cx, |store, cx| store.set_icon_padding(padding, cx));
+}
+
+fn slider_label(label: impl Into<String>, value: impl Into<String>) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .px(theme::s_8())
+        .child(div().flex_1().child(label.into()))
+        .child(
+            div()
+                .text_size(theme::fs_12())
+                .text_color(theme::text_muted())
+                .child(value.into()),
+        )
 }
 
 const fn view_icon(mode: ViewMode) -> Icon {

@@ -635,6 +635,8 @@ pub(crate) struct Settings {
     pub(crate) folders: FolderOrder,
     /// View mode for new tabs.
     pub(crate) default_view: ViewMode,
+    /// Padding around the grid icons, in logical pixels.
+    pub(crate) icon_padding: crate::explorer::IconPadding,
     /// Remember the view and sort for each folder (`folder_views.rs`), like Windows File Explorer.
     /// Off: every tab keeps its own view and sort, following the defaults until changed.
     pub(crate) remember_folder_views: bool,
@@ -848,6 +850,7 @@ impl Default for Settings {
             sort_descending: false,
             folders: FolderOrder::default(),
             default_view: ViewMode::default(),
+            icon_padding: crate::explorer::IconPadding::DEFAULT,
             remember_folder_views: true,
             keep_running: true,
             open_folders_in_arke: false,
@@ -1161,6 +1164,8 @@ pub(crate) struct SettingsStore {
     pub(crate) first_run: bool,
     path: Option<PathBuf>,
     save_task: Option<Task<()>>,
+    /// A slider change while the settings file was still loading.
+    pending_icon_padding: Option<crate::explorer::IconPadding>,
     /// Changes made so far; each write says which change it holds (see [`save_change`]).
     changes: u64,
     /// The newest change written to the file so far (see [`save_change`]).
@@ -1226,6 +1231,7 @@ impl SettingsStore {
                 .then(|| cx.on_app_quit(Self::save_before_quit)),
             path,
             save_task: None,
+            pending_icon_padding: None,
             changes: 0,
             written: Arc::default(),
         });
@@ -1275,6 +1281,9 @@ impl SettingsStore {
         loaded
             .folder_covers
             .append(&mut self.settings.folder_covers);
+        if let Some(padding) = self.pending_icon_padding.take() {
+            loaded.icon_padding = padding;
+        }
         let merged = loaded != file;
         self.settings = loaded;
         cx.notify();
@@ -1288,6 +1297,17 @@ impl SettingsStore {
     pub(crate) fn mark_loaded(&mut self, cx: &mut Context<Self>) {
         self.loaded = true;
         cx.notify();
+    }
+
+    pub(crate) fn set_icon_padding(
+        &mut self,
+        padding: crate::explorer::IconPadding,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.loaded && self.path.is_some() {
+            self.pending_icon_padding = Some(padding);
+        }
+        self.update(|settings| settings.icon_padding = padding, cx);
     }
 
     /// Changes settings: applies now, writes the file in the background shortly after. Until the

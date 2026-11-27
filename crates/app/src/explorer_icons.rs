@@ -13,8 +13,7 @@
 use std::borrow::Cow;
 
 use gpui::{
-    AnyElement, Context, DispatchPhase, Pixels, ScrollDelta, ScrollEvent, Window, canvas,
-    prelude::*, px,
+    AnyElement, Context, DispatchPhase, ScrollDelta, ScrollEvent, Window, canvas, prelude::*,
 };
 use rust_i18n::t;
 
@@ -36,14 +35,41 @@ pub(crate) enum ZoomTarget {
     Details,
 }
 
-/// The four sizes Explorer names and the largest, smallest first, with their tile metrics.
-const ANCHORS: [(IconSize, theme::Tile); 5] = [
-    (IconSize::SMALL, theme::TILE_SMALL),
-    (IconSize::MEDIUM, theme::TILE_MEDIUM),
-    (IconSize::LARGE, theme::TILE_LARGE),
-    (IconSize::EXTRA_LARGE, theme::TILE_XL),
-    (IconSize::LARGEST, theme::TILE_LARGEST),
-];
+/// Extra space around the icon in logical pixels. The filename has its own reserved space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "i32", into = "u8")]
+pub(crate) struct IconPadding(u8);
+
+impl IconPadding {
+    pub(crate) const MIN: u8 = 4;
+    pub(crate) const MAX: u8 = 40;
+    pub(crate) const DEFAULT: Self = Self(8);
+
+    pub(crate) fn from_fraction(fraction: f32) -> Self {
+        let fraction = if fraction.is_finite() {
+            fraction.clamp(0., 1.)
+        } else {
+            0.
+        };
+        Self(Self::MIN + (fraction * f32::from(Self::MAX - Self::MIN)).round() as u8)
+    }
+
+    pub(crate) fn fraction(self) -> f32 {
+        f32::from(self.0 - Self::MIN) / f32::from(Self::MAX - Self::MIN)
+    }
+}
+
+impl From<i32> for IconPadding {
+    fn from(px: i32) -> Self {
+        Self(px.clamp(i32::from(Self::MIN), i32::from(Self::MAX)) as u8)
+    }
+}
+
+impl From<IconPadding> for u8 {
+    fn from(padding: IconPadding) -> Self {
+        padding.0
+    }
+}
 
 impl Default for IconSize {
     /// The size the Icons view always had; what new folders get.
@@ -104,23 +130,16 @@ impl IconSize {
         Self::from_px(lo + fraction.clamp(0., 1.) * (hi - lo))
     }
 
-    /// Tile metrics: the named sizes use their own, sizes between them are interpolated, so the
-    /// grid grows smoothly while the slider moves.
-    pub(crate) fn tile(self) -> theme::Tile {
-        let ((a, ta), (b, tb)) = ANCHORS
-            .windows(2)
-            .map(|w| (w[0], w[1]))
-            .find(|(_, (b, _))| self.0 <= b.0)
-            .unwrap_or((ANCHORS[3], ANCHORS[4]));
-        let t = (f32::from(self.0.saturating_sub(a.0)) / f32::from(b.0 - a.0)).clamp(0., 1.);
-        let mix = |p: Pixels, q: Pixels| px(f32::from(p).mul_add(1. - t, f32::from(q) * t).round());
-        // The tile constants are at 100%; the interface scale multiplies the result.
-        let k = theme::scale_pct() as f32 / 100.;
+    /// The same size for vector icons and thumbnail boxes. Leave room for two filename lines
+    /// and a minimum width for short names even with small icons at minimum padding.
+    pub(crate) fn tile(self, padding: IconPadding) -> theme::Tile {
+        let image = f32::from(self.0);
+        let padding = f32::from(u8::from(padding));
         theme::Tile {
-            w: mix(ta.w, tb.w) * k,
-            h: mix(ta.h, tb.h) * k,
-            image: px(f32::from(self.0)) * k,
-            icon: mix(ta.icon, tb.icon) * k,
+            w: theme::scaled_px((image + 2. * padding).max(72.)),
+            h: theme::scaled_px(image + 2. * padding + 36.),
+            image: theme::scaled_px(image),
+            padding: theme::scaled_px(padding),
         }
     }
 
@@ -232,7 +251,7 @@ pub(crate) fn zoom(view: ViewMode, size: IconSize, steps: i32) -> Option<ZoomTar
 impl Explorer {
     /// The grid's tile metrics at the current icon size.
     pub(crate) fn tile(&self) -> theme::Tile {
-        self.icon_size.tile()
+        self.icon_size.tile(self.icon_padding)
     }
 
     /// The user picked an icon size: show Icons at that size and remember it for this folder.
@@ -405,29 +424,44 @@ mod tests {
     }
 
     #[test]
-    fn named_sizes_keep_their_tiles_and_sizes_between_grow_smoothly() {
-        for (size, tile) in ANCHORS {
-            assert_eq!(size.tile(), tile, "{size:?}");
+    fn padding_changes_the_tile_without_changing_the_icon() {
+        let compact = IconPadding::from_fraction(0.);
+        let roomy = IconPadding::from_fraction(1.);
+        for size in IconSize::LADDER {
+            let a = size.tile(compact);
+            let b = size.tile(roomy);
+            assert!(a.w < b.w && a.h < b.h, "{size:?}");
+            assert_eq!(a.image, b.image);
+            assert_eq!(a.image, theme::scaled_px(f32::from(size.0)));
+            assert!(a.w >= a.image + a.padding * 2.);
+            assert!(a.h >= a.image + a.padding * 2. + theme::scaled_px(36.));
         }
-        let all: Vec<IconSize> = (0..=200)
-            .map(|i| IconSize::from_fraction(i as f32 / 200.))
-            .collect();
-        assert_eq!(all.first(), Some(&IconSize::SMALL));
-        assert_eq!(all.last(), Some(&IconSize::LARGEST));
-        for pair in all.windows(2) {
-            let (a, b) = (pair[0].tile(), pair[1].tile());
-            assert!(a.w <= b.w && a.h <= b.h && a.image <= b.image && a.icon <= b.icon);
+        for pair in IconSize::LADDER.windows(2) {
+            let a = pair[0].tile(compact);
+            let b = pair[1].tile(compact);
+            assert!(a.h < b.h && a.image < b.image && a.w <= b.w);
         }
-        for size in &all {
-            let t = size.tile();
-            assert!(
-                t.image < t.w && t.image < t.h,
-                "{size:?}: image fits its tile"
+    }
+
+    #[test]
+    fn padding_round_trips_and_clamps_stored_values() {
+        for px in IconPadding::MIN..=IconPadding::MAX {
+            let value = IconPadding::from(i32::from(px));
+            assert_eq!(IconPadding::from_fraction(value.fraction()), value);
+            assert_eq!(
+                serde_json::from_str::<IconPadding>(&px.to_string()).unwrap(),
+                value
             );
-            assert!(t.icon <= t.image, "{size:?}: kind icon fits the image area");
+            assert_eq!(serde_json::to_string(&value).unwrap(), px.to_string());
         }
-        assert!(IconSize::LADDER.windows(2).all(|w| w[0] < w[1]));
-        assert!(ANCHORS.iter().all(|(s, _)| IconSize::LADDER.contains(s)));
+        assert_eq!(
+            serde_json::from_str::<IconPadding>("-10").unwrap().0,
+            IconPadding::MIN
+        );
+        assert_eq!(
+            serde_json::from_str::<IconPadding>("1000").unwrap().0,
+            IconPadding::MAX
+        );
     }
 
     #[test]

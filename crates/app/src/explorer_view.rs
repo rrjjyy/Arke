@@ -1039,7 +1039,7 @@ impl Explorer {
             .map(|store| &store.read(cx).settings.folder_covers)
             .filter(|covers| !covers.is_empty());
         let folder_px = thumb_px.map(|_| {
-            arke_core::thumbs::source_size(f32::from(self.tile().icon) * 0.68, self.ui_scale)
+            arke_core::thumbs::source_size(f32::from(self.tile().image) * 0.68, self.ui_scale)
         });
         let key = |ix: usize, visible: bool| {
             entries.get(ix).and_then(|e| {
@@ -1198,15 +1198,13 @@ impl Explorer {
                             })
                             .relative()
                             .group(Self::check_group(ix))
-                            .children(check)
-                            .children(badge)
                             .w(tile.w)
                             .h(tile.h)
                             .flex_none()
                             .flex()
                             .flex_col()
                             .items_center()
-                            .pt(theme::s_4())
+                            .pt(tile.padding)
                             .px(theme::s_4())
                             .gap(theme::s_4())
                             .when(entry.is_hidden(), |d| d.text_color(theme::text_subtle()))
@@ -1219,10 +1217,12 @@ impl Explorer {
                                     .items_center()
                                     .justify_center()
                                     .child(listed_visual(
-                                        shares, entry, image, tile.image, tile.icon,
+                                        shares, entry, image, tile.image, tile.image,
                                     )),
                             )
                             .child(label)
+                            .children(check)
+                            .children(badge)
                             .into_any_element()
                     })
                     .collect();

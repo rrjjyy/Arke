@@ -154,6 +154,32 @@ fn view_options_flyout(cx: &mut TestAppContext) {
             .peek(Path::new(r"C:\many"))
     });
     assert_eq!(remembered.map(|v| v.icons), Some(half));
+
+    // The separate slider changes tile geometry in the live grid, keeping the image size.
+    let slide_padding = |cx: &mut VisualTestContext, fraction: f32| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let bounds = cx
+            .debug_bounds("vo-icon-padding")
+            .expect("padding slider drawn");
+        cx.simulate_click(
+            bounds.origin + point(bounds.size.width * fraction, bounds.size.height / 2.),
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        view.update(cx, |v, _| v.tile())
+    };
+    let compact = slide_padding(cx, 0.2);
+    let roomy = slide_padding(cx, 0.8);
+    assert!(compact.w < roomy.w && compact.h < roomy.h);
+    assert_eq!(compact.image, roomy.image);
+    assert_eq!(icons_of(&view, cx), (ViewMode::Icons, half));
+    let stored = cx.update(|_, cx| SettingsStore::global(cx).read(cx).settings.icon_padding);
+    assert_eq!(
+        roomy.padding,
+        crate::theme::scaled_px(f32::from(u8::from(stored)))
+    );
+
     // The keys still land on Explorer's sizes.
     cx.simulate_keystrokes("ctrl-shift-4");
     assert_eq!(icons_of(&view, cx), (ViewMode::Icons, IconSize::SMALL));
