@@ -102,6 +102,14 @@ pub struct SvgRenderer {
 /// scales should retain this value to avoid re-paying the parse cost.
 pub struct ParsedSvg(usvg::Tree);
 
+impl ParsedSvg {
+    /// The intrinsic dimensions of the document.
+    pub fn dimensions(&self) -> (f32, f32) {
+        let size = self.0.size();
+        (size.width(), size.height())
+    }
+}
+
 /// The size in which to rasterize the SVG.
 #[derive(Clone, Copy)]
 pub enum SvgSize {

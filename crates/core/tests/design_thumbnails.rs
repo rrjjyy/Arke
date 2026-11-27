@@ -95,3 +95,88 @@ fn cdr_reads_an_older_riff_preview() {
     let decoded = decode_design_thumbnail(Cursor::new(bytes), "cdr", 96).unwrap();
     assert_eq!(decoded.rgba, PIXEL);
 }
+
+fn composite(version: u16, depth: u16, compression: u16, image: &[u8]) -> Vec<u8> {
+    let mut file = b"8BPS".to_vec();
+    file.extend(version.to_be_bytes());
+    file.extend([0; 6]);
+    file.extend(4_u16.to_be_bytes()); // RGB plus merged alpha
+    file.extend(1_u32.to_be_bytes());
+    file.extend(2_u32.to_be_bytes());
+    file.extend(depth.to_be_bytes());
+    file.extend(3_u16.to_be_bytes()); // RGB
+    file.extend([0; 8]); // color data and image resources
+    if version == 1 {
+        file.extend(6_u32.to_be_bytes());
+        file.extend(2_u32.to_be_bytes());
+    } else {
+        file.extend(10_u64.to_be_bytes());
+        file.extend(2_u64.to_be_bytes());
+    }
+    file.extend((-1_i16).to_be_bytes()); // merged image uses transparency
+    file.extend(compression.to_be_bytes());
+    file.extend(image);
+    file
+}
+
+#[test]
+fn reads_psd_and_psb_composites_without_a_stored_thumbnail() {
+    let pixels = [220, 24, 75, 255, 10, 35, 40, 96];
+    let planar = [220, 10, 24, 35, 75, 40, 255, 96];
+    let mut rle = Vec::new();
+    for _ in 0..4 {
+        rle.extend(3_u32.to_be_bytes());
+    }
+    for row in planar.as_chunks::<2>().0 {
+        rle.push(1); // PackBits literal run with two samples
+        rle.extend(row);
+    }
+    let mut zip = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    zip.write_all(&planar).unwrap();
+    let zip = zip.finish().unwrap();
+    let mut delta = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    for row in planar.as_chunks::<2>().0 {
+        let start = u16::from(row[0]) << 8;
+        let end = u16::from(row[1]) << 8;
+        delta.write_all(&start.to_be_bytes()).unwrap();
+        delta
+            .write_all(&end.wrapping_sub(start).to_be_bytes())
+            .unwrap();
+    }
+    let delta = delta.finish().unwrap();
+    for file in [
+        composite(1, 8, 0, &planar),
+        composite(2, 8, 1, &rle),
+        composite(1, 8, 2, &zip),
+        composite(1, 16, 3, &delta),
+    ] {
+        assert!(decode_design_thumbnail(Cursor::new(&file), "psd", 2).is_none());
+        let image = arke_core::thumbs::decode_psd_composite(Cursor::new(&file), 2).unwrap();
+        assert_eq!((image.width, image.height), (2, 1));
+        assert_eq!(image.rgba, pixels);
+        let small = arke_core::thumbs::decode_psd_composite(Cursor::new(&file), 1).unwrap();
+        assert_eq!(small.rgba, pixels[4..]);
+        let truncated = &file[..file.len() - 8];
+        assert!(arke_core::thumbs::decode_psd_composite(Cursor::new(truncated), 2).is_none());
+    }
+}
+
+#[test]
+fn reads_the_tiff_preview_from_a_binary_eps() {
+    let mut tiff = Cursor::new(Vec::new());
+    RgbaImage::from_pixel(1, 1, Rgba(PIXEL))
+        .write_to(&mut tiff, ImageFormat::Tiff)
+        .unwrap();
+    let tiff = tiff.into_inner();
+    let mut eps = vec![0; 30];
+    eps[..4].copy_from_slice(&[0xc5, 0xd0, 0xd3, 0xc6]);
+    eps[20..24].copy_from_slice(&30_u32.to_le_bytes());
+    eps[24..28].copy_from_slice(&(tiff.len() as u32).to_le_bytes());
+    eps.extend(tiff);
+    assert_eq!(
+        decode_design_thumbnail(Cursor::new(eps), "eps", 96)
+            .unwrap()
+            .rgba,
+        PIXEL
+    );
+}

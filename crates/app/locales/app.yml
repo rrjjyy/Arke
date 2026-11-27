@@ -8631,6 +8631,14 @@ cloud.not_synced:
   ja: まだ同期されていないか、同期クライアントで問題が報告されました
 
 # ─── PDF preview
+preview.design_unreadable:
+  en: "No readable preview is available for this design file."
+  zh-TW: "找不到可讀取的設計檔案預覽。"
+  zh-CN: "无法读取此设计文件的预览。"
+  de: Für diese Designdatei ist keine lesbare Vorschau verfügbar.
+  es: No hay una vista previa legible para este archivo de diseño.
+  pt-BR: Não há uma visualização legível para este arquivo de design.
+  ja: このデザインファイルのプレビューを読み込めません。
 preview.pdf_unreadable:
   en: "This PDF can't be previewed (it may be protected or damaged)"
   zh-TW: "無法預覽這個 PDF（可能受密碼保護或已損毀）"

@@ -55,6 +55,7 @@ mod caption;
 mod cloud_places;
 mod commands;
 mod crashlog;
+mod design_preview;
 mod explorer;
 mod folder_handler;
 mod folder_views;

@@ -3,7 +3,7 @@
 //! Local disks only; the caller decides.
 
 mod design;
-pub use design::decode_design_thumbnail;
+pub use design::{decode_design_thumbnail, decode_psd_composite};
 
 use std::io::Cursor;
 

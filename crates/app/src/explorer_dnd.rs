@@ -28,7 +28,7 @@ use arke_core::thumbs::{THUMBNAIL_SIZE, Thumbnail, decode_thumbnail};
 use gpui::{
     AnyElement, App, Context, DispatchPhase, ExternalPaths, IntoElement, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point,
-    Render, RenderImage, SharedString, Styled, WeakEntity, Window, canvas, div,
+    Render, SharedString, Styled, WeakEntity, Window, canvas, div,
 };
 use rust_i18n::t;
 
@@ -146,20 +146,6 @@ struct DragImageJob {
     ready: Option<Thumbnail>,
     /// No cached image, but the file is a decodable image on a local disk.
     decode: bool,
-}
-
-/// Converts a loaded image back to pixels (BGRA to RGBA).
-fn thumbnail_of(image: &RenderImage) -> Option<Thumbnail> {
-    let size = image.size(0);
-    let mut rgba = image.as_bytes(0)?.to_vec();
-    for p in rgba.as_chunks_mut::<4>().0 {
-        p.swap(0, 2);
-    }
-    Some(Thumbnail {
-        width: u32::try_from(size.width.0).ok()?,
-        height: u32::try_from(size.height.0).ok()?,
-        rgba,
-    })
 }
 
 /// Small card that follows the cursor during a drag.
@@ -836,7 +822,7 @@ impl Explorer {
             // The row's name may be a nested tree path: key on the dragged file itself.
             job.ready = MediaKey::at(job.request.path.clone(), &entry, Some(THUMBNAIL_SIZE))
                 .and_then(|key| self.media.read(cx).get_or_nearby(&key))
-                .and_then(|image| thumbnail_of(&image));
+                .and_then(|image| crate::media::thumbnail_of(&image));
             job.decode = job.ready.is_none() && can_thumbnail(&entry);
         }
         Some(job)

@@ -19,8 +19,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use arke_core::entry::EntryKind;
 use arke_core::filetype::{
-    MAX_THUMBNAIL_SOURCE, can_pdf_thumbnail, can_thumbnail, can_video_thumbnail, wants_system_icon,
-    wants_type_icon,
+    MAX_THUMBNAIL_SOURCE, can_design_thumbnail, can_pdf_thumbnail, can_thumbnail,
+    can_video_thumbnail, wants_system_icon, wants_type_icon,
 };
 use arke_core::loader::Loader;
 use arke_core::thumb_cache::{ThumbCache, ThumbKey};
@@ -70,6 +70,7 @@ pub(crate) fn thumb_cache() -> &'static ThumbCache {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MediaKind {
     Thumbnail,
+    Design,
     FolderPreview,
     SystemIcon,
     /// A video's thumbnail: a frame, from Windows, made in a separate process (`thumb_host.rs`).
@@ -83,7 +84,7 @@ impl MediaKind {
     pub(crate) const fn is_picture(self) -> bool {
         matches!(
             self,
-            Self::Thumbnail | Self::FolderPreview | Self::Video | Self::Pdf
+            Self::Thumbnail | Self::Design | Self::FolderPreview | Self::Video | Self::Pdf
         )
     }
 }
@@ -167,6 +168,16 @@ impl MediaKey {
 
     /// Key for the file at `path` (whose listing entry is `entry`).
     pub(crate) fn at(path: PathBuf, entry: &Entry, thumbnail_px: Option<u32>) -> Option<Self> {
+        if let Some(px) = thumbnail_px.filter(|_| can_design_thumbnail(entry)) {
+            return Some(Self {
+                path,
+                modified: entry.modified,
+                size: entry.size,
+                kind: MediaKind::Design,
+                px,
+                cover: None,
+            });
+        }
         if wants_type_icon(entry)
             && !entry.is_cloud_placeholder()
             && icon_is_per_file(entry.extension())
@@ -282,6 +293,7 @@ pub(crate) struct MediaStore {
     order: VecDeque<MediaKey>,
     bytes: usize,
     thumbs: Loader<MediaKey>,
+    designs: Loader<MediaKey>,
     folders: Loader<MediaKey>,
     folder_checks: HashMap<MediaKey, (Instant, Option<MediaKey>)>,
     folder_timer: Option<Task<()>>,
@@ -317,6 +329,20 @@ pub(crate) fn to_render_image(t: Thumbnail) -> Option<Arc<RenderImage>> {
     }
     let buffer = image::RgbaImage::from_raw(t.width, t.height, bgra)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+/// Converts a loaded image back to pixels (BGRA to RGBA).
+pub(crate) fn thumbnail_of(image: &RenderImage) -> Option<Thumbnail> {
+    let size = image.size(0);
+    let mut rgba = image.as_bytes(0)?.to_vec();
+    for p in rgba.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+    }
+    Some(Thumbnail {
+        width: u32::try_from(size.width.0).ok()?,
+        height: u32::try_from(size.height.0).ok()?,
+        rgba,
+    })
 }
 
 /// Pixels with less alpha than this are ignored when judging an icon (rounding noise).
@@ -420,6 +446,25 @@ impl MediaStore {
                 let _ = tx.send(MediaEvent::Loaded(key.clone(), thumb));
             })
         };
+        let designs = {
+            let fs = Arc::clone(&services.fs);
+            let shell = Arc::clone(&services.shell);
+            let tx = tx.clone();
+            Loader::new("design-thumbnail", 2, move |key: &MediaKey| {
+                let thumb = thumb_cache().load(&key.thumb_key(), || {
+                    let ext = key.path.extension()?.to_str()?.to_ascii_lowercase();
+                    crate::design_preview::render(
+                        fs.as_ref(),
+                        shell.as_ref(),
+                        &key.path,
+                        &ext,
+                        key.px,
+                        false,
+                    )
+                });
+                let _ = tx.send(MediaEvent::Loaded(key.clone(), thumb));
+            })
+        };
         let folders = {
             let fs = Arc::clone(&services.fs);
             let tx = tx.clone();
@@ -511,6 +556,7 @@ impl MediaStore {
             order: VecDeque::new(),
             bytes: 0,
             thumbs,
+            designs,
             folders,
             folder_checks: HashMap::new(),
             folder_timer: None,
@@ -541,6 +587,7 @@ impl MediaStore {
                 // again).
                 match key.kind {
                     MediaKind::Thumbnail => self.thumbs.acknowledge(&key),
+                    MediaKind::Design => self.designs.acknowledge(&key),
                     MediaKind::FolderPreview => self.folders.acknowledge(&key),
                     MediaKind::SystemIcon => self.icons.acknowledge(&key),
                     MediaKind::Video => self.videos.acknowledge(&key),
@@ -876,14 +923,15 @@ impl MediaStore {
         if keys == self.last_wanted {
             return;
         }
-        let (mut thumbs, mut icons, mut videos, mut pdfs) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut thumbs, mut designs, mut icons, mut videos, mut pdfs) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for key in &keys {
             if self.cache.contains_key(key) {
                 continue;
             }
             match key.kind {
                 MediaKind::Thumbnail => thumbs.push(key.clone()),
+                MediaKind::Design => designs.push(key.clone()),
                 MediaKind::FolderPreview => {}
                 MediaKind::SystemIcon => icons.push(key.clone()),
                 MediaKind::Video => videos.push(key.clone()),
@@ -891,6 +939,7 @@ impl MediaStore {
             }
         }
         self.thumbs.set_wanted(thumbs);
+        self.designs.set_wanted(designs);
         self.icons.set_wanted(icons);
         self.videos.set_wanted(videos);
         self.pdfs.set_wanted(pdfs);

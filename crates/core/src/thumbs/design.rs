@@ -1,5 +1,8 @@
 //! Small, embedded previews in Photoshop and CorelDRAW documents.
 
+mod psd;
+pub use psd::decode_psd_composite;
+
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
@@ -18,7 +21,7 @@ pub fn decode_design_thumbnail(
 ) -> Option<Thumbnail> {
     file.rewind().ok()?;
     match extension {
-        "psd" => psd_preview(&mut file, max_side),
+        "psd" | "psb" => psd_preview(&mut file, max_side),
         "cdr" => {
             let magic = read::<4>(&mut file)?;
             file.rewind().ok()?;
@@ -28,8 +31,26 @@ pub fn decode_design_thumbnail(
                 _ => None,
             }
         }
+        "eps" | "ps" | "ai" => eps_preview(file, max_side),
         _ => None,
     }
+}
+
+fn eps_preview(mut file: impl Read + Seek, max_side: u32) -> Option<Thumbnail> {
+    let header = read::<30>(&mut file)?;
+    // DOS EPS may contain a TIFF preview separate from its PostScript stream.
+    if header[..4] != [0xc5, 0xd0, 0xd3, 0xc6] {
+        return None;
+    }
+    let offset = u64::from(u32::from_le_bytes(header[20..24].try_into().ok()?));
+    let size = u64::from(u32::from_le_bytes(header[24..28].try_into().ok()?));
+    if offset < 30 || !(1..=MAX_PREVIEW).contains(&size) {
+        return None;
+    }
+    seek(&mut file, offset)?;
+    let mut data = vec![0; size as usize];
+    file.read_exact(&mut data).ok()?;
+    decode_preview(&data, max_side)
 }
 
 fn read<const N: usize>(file: &mut impl Read) -> Option<[u8; N]> {
@@ -46,7 +67,7 @@ fn psd_preview(file: &mut (impl Read + Seek), max_side: u32) -> Option<Thumbnail
     let file_end = file.seek(SeekFrom::End(0)).ok()?;
     seek(file, 0)?;
     let header = read::<26>(file)?;
-    if &header[..6] != b"8BPS\0\x01" {
+    if &header[..4] != b"8BPS" || !matches!(&header[4..6], [0, 1 | 2]) {
         return None;
     }
     let color_data = u64::from(u32::from_be_bytes(read(file)?));
@@ -150,14 +171,17 @@ fn cdr_package(file: impl Read + Seek, max_side: u32) -> Option<Thumbnail> {
     if zip.len() > MAX_BLOCKS {
         return None;
     }
-    [
+    let mut paths = [
         "metadata/thumbnails/thumbnail.bmp",
         "metadata/thumbnails/thumbnail.png",
         "previews/thumbnail.png",
         "previews/page1.png",
-    ]
-    .into_iter()
-    .find_map(|name| {
+    ];
+    if max_side > 512 {
+        // Later CDR files may carry a separate first-page preview larger than the thumbnail.
+        paths.rotate_right(1);
+    }
+    paths.into_iter().find_map(|name| {
         let part = zip.by_name(name).ok()?;
         if part.size() > MAX_PREVIEW {
             return None;

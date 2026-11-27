@@ -1063,6 +1063,15 @@ impl Explorer {
             })
         };
         let keys: Vec<Option<MediaKey>> = range.clone().map(|ix| key(ix, true)).collect();
+        let fallback_icons: Vec<_> = range
+            .clone()
+            .zip(&keys)
+            .map(|(ix, key)| {
+                key.as_ref()
+                    .filter(|key| key.kind == crate::media::MediaKind::Design)
+                    .and_then(|_| MediaKey::sized(&dir, &entries[ix], None))
+            })
+            .collect();
         // A page ahead, then a page back (scrolling back finds them still decoded).
         let prefetch_end = (range.end + range.len()).min(entries.len());
         let prefetch_start = range.start.saturating_sub(range.len());
@@ -1070,6 +1079,7 @@ impl Explorer {
             .iter()
             .flatten()
             .cloned()
+            .chain(fallback_icons.iter().flatten().cloned())
             .chain((range.end..prefetch_end).filter_map(|ix| key(ix, false)))
             .chain(
                 (prefetch_start..range.start)
@@ -1081,7 +1091,12 @@ impl Explorer {
         let media = self.media.read(cx);
         // A thumbnail decoded for another icon size stands in until this size's arrives.
         keys.iter()
-            .map(|k| k.as_ref().and_then(|k| media.get_or_nearby(k)))
+            .zip(&fallback_icons)
+            .map(|(key, fallback)| {
+                key.as_ref()
+                    .and_then(|key| media.get_or_nearby(key))
+                    .or_else(|| fallback.as_ref().and_then(|key| media.get(key)))
+            })
             .collect()
     }
 

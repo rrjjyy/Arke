@@ -464,7 +464,6 @@ fn archive_preview(
 /// from taking long to parse.
 const SVG_MAX_SOURCE: u64 = 8 * 1024 * 1024;
 /// Width the first, small render of an SVG is made at to learn its proportions.
-const SVG_PROBE_SIDE: u32 = 512;
 
 /// Most markup tags a previewed SVG may have. Drawings with more take seconds to render and
 /// nothing in a preview is worth that.
@@ -538,48 +537,36 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// An SVG rendered to `IMAGE_SIDE` on its long side by GPUI's renderer (resvg). It is parsed once
-/// and rendered twice: a small render shows whether it is portrait or landscape, since the
-/// renderer fits a width. Fonts come from the system; the file is never run or fetched from.
-fn load_svg(fs: &dyn Fs, renderer: &gpui::SvgRenderer, path: &Path, size: u64) -> PreviewData {
+/// Rasterize a self-contained SVG, sizing it to fit before allocating any pixels.
+pub(crate) fn raster_svg(
+    renderer: &gpui::SvgRenderer,
+    bytes: &[u8],
+    max_side: u32,
+) -> Option<Arc<RenderImage>> {
     use gpui::{DevicePixels, SvgSize};
+    if !svg_is_self_contained(bytes) {
+        return None;
+    }
+    let parsed = renderer.parse_svg(bytes).ok()?;
+    let (width, height) = parsed.dimensions();
+    let scale = max_side as f32 / width.max(height);
+    let device = |v: f32| DevicePixels((v * scale).round().max(1.) as i32);
+    renderer
+        .render_parsed(
+            &parsed,
+            SvgSize::ExactSize(gpui::size(device(width), device(height))),
+        )
+        .ok()
+}
+
+fn load_svg(fs: &dyn Fs, renderer: &gpui::SvgRenderer, path: &Path, size: u64) -> PreviewData {
     if size == 0 || size > SVG_MAX_SOURCE {
         return PreviewData::Nothing;
     }
-    let device = |v: u32| DevicePixels(i32::try_from(v).unwrap_or(i32::MAX));
     let Ok(bytes) = fs.read(path, SVG_MAX_SOURCE) else {
         return PreviewData::Nothing;
     };
-    if !svg_is_self_contained(&bytes) {
-        return PreviewData::Nothing;
-    }
-    let Ok(parsed) = renderer.parse_svg(&bytes) else {
-        return PreviewData::Nothing;
-    };
-    let Ok(probe) = renderer.render_parsed(
-        &parsed,
-        SvgSize::Size(gpui::size(device(SVG_PROBE_SIDE), device(SVG_PROBE_SIDE))),
-    ) else {
-        return PreviewData::Nothing;
-    };
-    let probe_size = probe.size(0);
-    // Width over height of the picture; at least 1 pixel each way.
-    let aspect = u32::try_from(probe_size.width.0).unwrap_or(1).max(1) as f32
-        / u32::try_from(probe_size.height.0).unwrap_or(1).max(1) as f32;
-    let picture = if aspect >= 1. {
-        // Landscape or square: the width is the long side, and the height follows.
-        renderer.render_parsed(
-            &parsed,
-            SvgSize::Size(gpui::size(device(IMAGE_SIDE), device(IMAGE_SIDE))),
-        )
-    } else {
-        let width = (IMAGE_SIDE as f32 * aspect).round().max(1.) as u32;
-        renderer.render_parsed(
-            &parsed,
-            SvgSize::ExactSize(gpui::size(device(width), device(IMAGE_SIDE))),
-        )
-    };
-    let Ok(image) = picture else {
+    let Some(image) = raster_svg(renderer, &bytes, IMAGE_SIDE) else {
         return PreviewData::Nothing;
     };
     let rendered_size = image.size(0);
@@ -659,6 +646,21 @@ fn load(
     let size = entry.size;
     if entry.is_dir_like() {
         return load_folder(fs, path, show_hidden, sort);
+    }
+    if arke_core::filetype::can_design_thumbnail(entry) {
+        return crate::design_preview::render(fs, shell, path, entry.extension(), 3072, true)
+            .and_then(|thumb| {
+                let (width, height) = (thumb.width, thumb.height);
+                crate::media::to_render_image(thumb).map(|image| PreviewData::Image {
+                    image,
+                    width,
+                    height,
+                    info: None,
+                })
+            })
+            .unwrap_or_else(|| {
+                PreviewData::Unreadable(t!("preview.design_unreadable").into_owned())
+            });
     }
     if let Some(office) = arke_core::office::office_kind(&entry.name) {
         return load_office(fs, path, size, office, 0);
@@ -1100,7 +1102,10 @@ impl Explorer {
         let item = (on && !self.quick_look)
             .then(|| self.item_target(true))
             .flatten()
-            .filter(|(path, _)| !arke_core::remote::is_remote(path));
+            .filter(|(path, entry)| {
+                !arke_core::remote::is_remote(path)
+                    && !arke_core::filetype::can_design_thumbnail(entry)
+            });
         let Some((item, _)) = item else {
             self.toggle_quick_look(cx);
             return;
@@ -3694,7 +3699,14 @@ impl Explorer {
     /// The preview image is at most `IMAGE_SIDE` on the long side; when zoomed, load a sharp one
     /// in the background if the original is larger.
     fn load_full_image(&mut self, path: PathBuf, width: u32, height: u32) {
-        if self.zoom.full.is_none() && width.max(height) > IMAGE_SIDE {
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default();
+        if self.zoom.full.is_none()
+            && width.max(height) > IMAGE_SIDE
+            && !arke_core::filetype::is_design_extension(&extension.to_ascii_lowercase())
+        {
             self.zoom.generation += 1;
             let generation = self.zoom.generation;
             let fs = Arc::clone(&self.services.fs);

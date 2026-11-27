@@ -140,6 +140,19 @@ pub fn can_pdf_thumbnail(entry: &Entry) -> bool {
         && entry.extension() == "pdf"
 }
 
+/// Extensions handled by the design document renderers.
+pub fn is_design_extension(extension: &str) -> bool {
+    matches!(extension, "psd" | "psb" | "cdr" | "ai" | "ps" | "eps")
+}
+
+/// A local design file that may be read without hydrating a cloud placeholder.
+pub fn can_design_thumbnail(entry: &Entry) -> bool {
+    entry.kind == EntryKind::File
+        && entry.size > 0
+        && !entry.is_cloud_placeholder()
+        && is_design_extension(entry.extension())
+}
+
 /// Formats we can decode in Rust for thumbnails (`.ico` uses the system icon).
 pub fn can_thumbnail(entry: &Entry) -> bool {
     entry.kind == EntryKind::File
