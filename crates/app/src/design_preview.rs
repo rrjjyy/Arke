@@ -362,7 +362,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn skips_blank_cdr_pages_and_rerenders_the_artwork_at_zoom_size() -> anyhow::Result<()> {
+    fn skips_blank_cdr_pages_and_rerenders_the_artwork_at_zoom_size() -> Result<(), &'static str> {
         let document = r#"<html><body>
             <svg:svg width="200" height="100"></svg:svg>
             <svg:svg width="100" height="200">
@@ -371,15 +371,13 @@ mod tests {
             <svg:svg width="200" height="100">
                 <svg:rect x="25" y="20" width="150" height="60" fill="red"/>
             </svg:svg></body></html>"#;
-        let (fit, vector) = render_cdr_pages(document, 1600)
-            .ok_or_else(|| anyhow::anyhow!("the third page has artwork"))?;
+        let (fit, vector) = render_cdr_pages(document, 1600).ok_or("the third page has artwork")?;
         let zoom = vector
             .render(4096)
-            .ok_or_else(|| anyhow::anyhow!("the saved page can be rasterized again"))?;
+            .ok_or("the saved page can be rasterized again")?;
         assert_eq!((fit.size(0).width.0, fit.size(0).height.0), (1600, 800));
         assert_eq!((zoom.size(0).width.0, zoom.size(0).height.0), (4096, 2048));
-        let pixels = crate::media::thumbnail_of(&zoom)
-            .ok_or_else(|| anyhow::anyhow!("zoom image has pixels"))?;
+        let pixels = crate::media::thumbnail_of(&zoom).ok_or("zoom image has pixels")?;
         let center = (pixels.height / 2 * pixels.width + pixels.width / 2) as usize * 4;
         assert_eq!(&pixels.rgba[center..center + 4], &[255, 0, 0, 255]);
         Ok(())
