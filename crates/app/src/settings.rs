@@ -648,6 +648,8 @@ pub(crate) struct Settings {
     /// With `open_folders_in_arke`, Win+E and File Explorer started from the taskbar or Start
     /// (the same verb) open Arke too. Off: File Explorer started on purpose stays File Explorer.
     pub(crate) win_e_opens_arke: bool,
+    /// Enable the browser upload selection shortcut.
+    pub(crate) upload_picker: bool,
     /// One window: folders from other programs (#11), Win+E and Arke started again open as a tab
     /// in the window used last instead of a window of their own. "Open in new window" still opens
     /// one. Before 0.7 `open_external_in_tab` (see [`Settings::migrate_single_window`]).
@@ -855,6 +857,7 @@ impl Default for Settings {
             keep_running: true,
             open_folders_in_arke: false,
             win_e_opens_arke: false,
+            upload_picker: true,
             single_window: true,
             nav_scope: NavScope::AcrossTabs,
             swipe_nav: true,
@@ -2200,6 +2203,7 @@ mod tests {
             old.show_extensions
                 && old.show_thumbnails
                 && old.keep_running
+                && old.upload_picker
                 && old.fast_recycle
                 && old.fast_copy,
             "new switches default to on"

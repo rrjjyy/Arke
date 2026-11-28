@@ -135,6 +135,7 @@ mod win_purge;
 mod win_recycle;
 mod win_registry;
 mod win_takeover;
+mod win_upload;
 mod win_viewsite;
 mod win_virtual_drop;
 mod workspace;
@@ -628,6 +629,7 @@ fn app_main(mut args: Args) {
             install_tray(cx, &services, &store);
             follow_autostart_setting(&store, &services, cx);
             follow_takeover_setting(&store, &services, cx);
+            follow_upload_picker(&store, &services, cx);
             follow_win_e_hook(&store, &services, cx);
         }
         // The shell registration follows the setting in every process that is running, resident
@@ -881,6 +883,58 @@ fn follow_takeover_setting(
         }
     };
     // Settings may already be loaded; the observer only hears later changes.
+    apply(store.read(cx));
+    cx.observe(store, move |store, cx| apply(store.read(cx)))
+        .detach();
+}
+
+/// Register the upload shortcut only in the resident process and while its switch is on.
+fn follow_upload_picker(
+    store: &gpui::Entity<settings::SettingsStore>,
+    services: &Services,
+    cx: &mut App,
+) {
+    let (tx, rx) = flume::bounded(1);
+    let services = services.clone();
+    cx.spawn(async move |cx| {
+        while let Ok(target) = rx.recv_async().await {
+            cx.update(|cx| {
+                if !settings::SettingsStore::global(cx)
+                    .read(cx)
+                    .settings
+                    .upload_picker
+                {
+                    return;
+                }
+                let Some(window) = last_window(cx).or_else(|| {
+                    open_explorer(cx, &services, None, None, Instant::now())
+                        .then(|| last_window(cx))
+                        .flatten()
+                }) else {
+                    return;
+                };
+                let _ = window.update(cx, |ws, window, cx| {
+                    ws.begin_upload(target, cx);
+                    bring_to_front(window, None);
+                });
+                cx.activate(true);
+            });
+        }
+    })
+    .detach();
+    let mut hotkey = None;
+    let mut apply = move |store: &settings::SettingsStore| {
+        if !store.loaded {
+            return;
+        }
+        if store.settings.upload_picker {
+            if hotkey.is_none() {
+                hotkey = win_upload::Hotkey::start(tx.clone());
+            }
+        } else {
+            hotkey = None;
+        }
+    };
     apply(store.read(cx));
     cx.observe(store, move |store, cx| apply(store.read(cx)))
         .detach();

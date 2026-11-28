@@ -73,6 +73,8 @@ mod tabmove;
 mod uninstall_page;
 #[path = "workspace_update.rs"]
 pub(crate) mod update_page;
+#[path = "workspace_upload.rs"]
+mod upload;
 #[path = "workspace_welcome.rs"]
 mod welcome;
 #[path = "workspace_whats_new.rs"]
@@ -408,6 +410,7 @@ pub(crate) struct Workspace {
     _saved_workspaces: Subscription,
     /// Open Settings page (holds focus).
     settings_panel: Option<settings_panel::SettingsPage>,
+    upload_selection: Option<upload::Selection>,
     /// Open Recycle Bin page.
     recycle_page: Option<recycle_page::RecyclePage>,
     home_page: Option<home_page::HomeView>,
@@ -839,6 +842,7 @@ impl Workspace {
             saved_shown: None,
             _saved_workspaces: saved_workspaces,
             settings_panel: None,
+            upload_selection: None,
             recycle_page: None,
             home_page: None,
             whats_new: None,
@@ -3320,6 +3324,7 @@ impl Render for Workspace {
                 }),
             )
             .child(body)
+            .children(self.upload_bar(cx))
             .children(self.render_split_drop_zone(cx))
             // Horizontal tabs: the pin zone floats under the start of the strip, where the pinned
             // tabs are, without moving the tabs.

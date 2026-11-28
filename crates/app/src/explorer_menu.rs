@@ -1158,7 +1158,7 @@ impl Explorer {
         )
     }
 
-    pub(super) fn menu_targets(&self) -> Vec<(PathBuf, bool)> {
+    pub(crate) fn menu_targets(&self) -> Vec<(PathBuf, bool)> {
         if self.search_mode {
             return self
                 .search_hit(self.search_cursor)

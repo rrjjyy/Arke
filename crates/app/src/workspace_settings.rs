@@ -1735,6 +1735,14 @@ impl Workspace {
                 }),
             ),
             card(
+                Icon::OpenWith,
+                t!("settings.upload_picker"),
+                Some(t!("settings.upload_picker_desc")),
+                switch("upload-picker", s.upload_picker, |st| {
+                    st.upload_picker = !st.upload_picker;
+                }),
+            ),
+            card(
                 Icon::TabOpen,
                 t!("settings.single_window"),
                 Some(t!("settings.single_window_desc")),
