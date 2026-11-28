@@ -1,0 +1,85 @@
+name: Upload picker Windows portable build
+
+on:
+  push:
+    branches: [codex/package-upload-picker]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+
+jobs:
+  build:
+    if: github.repository == 'rrjjyy/Arke'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    outputs:
+      product_sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: portable-upload-picker
+      - name: Verify product source
+        id: source
+        shell: pwsh
+        run: |
+          $sha = (git rev-parse HEAD^).Trim()
+          $changed = @(git diff --name-only $sha HEAD)
+          if ($changed.Count -ne 1 -or $changed[0] -ne '.github/workflows/package-upload-picker.yml') {
+            throw "The packaging commit may only add this workflow."
+          }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+          "ARKE_COMMIT=$($sha.Substring(0,8))" >> $env:GITHUB_ENV
+      - name: Format and test upload selection
+        run: |
+          cargo fmt --all --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --locked -p arke-app --bin arke --target x86_64-pc-windows-msvc --config 'profile.release.package.windows.opt-level=0' --config 'profile.release.package.windows.codegen-units=64' win_upload::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --locked -p arke-app --bin arke --target x86_64-pc-windows-msvc --config 'profile.release.package.windows.opt-level=0' --config 'profile.release.package.windows.codegen-units=64' design_preview::tests
+      - name: Build Arke Windows x64
+        run: cargo build --locked --release -p arke-app --bin arke --target x86_64-pc-windows-msvc --config 'profile.release.package.windows.opt-level=0' --config 'profile.release.package.windows.codegen-units=64'
+      - name: Package the Windows x64 portable build
+        shell: pwsh
+        run: |
+          $source = 'https://github.com/rrjjyy/Arke/releases/download/v0.9.2-design-previews.3/Arke-Windows-x64-Portable-CDR-HD.zip'
+          Invoke-WebRequest -Uri $source -OutFile previous.zip
+          if ((Get-FileHash previous.zip).Hash -ne 'efd0a9d24a6e80f76b14c9eb26fa61726060c371b3a252690df776776e52a40e') {
+            throw "Unexpected digest for the previous portable package."
+          }
+          Expand-Archive previous.zip portable
+          Copy-Item target/x86_64-pc-windows-msvc/release/arke.exe portable/Arke.exe -Force
+          Add-Content -LiteralPath portable/使用说明.txt -Encoding utf8 -Value @'
+
+          Chrome 或 Edge 上传选文件
+
+          Arke 运行时，在浏览器的上传窗口按 Ctrl+Alt+Shift+U。
+          在 Arke 中选好文件，点击「使用所选文件」，再在原窗口点击「打开」。
+          若无法回填，请将已复制的路径粘贴到原窗口的「文件名」栏。
+          设置中的「上传时用 Arke 选文件」默认开启。
+          '@
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $name = 'Arke-Windows-x64-Portable-Upload-Picker.zip'
+          Compress-Archive -Path portable/* -DestinationPath "dist/$name" -CompressionLevel Optimal
+          $digest = (Get-FileHash "dist/$name").Hash.ToLowerInvariant()
+          "$digest *$name" | Set-Content "dist/$name.sha256"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path "dist/$name").Path)
+          try {
+            if (!$zip.GetEntry('Arke.exe') -or !$zip.GetEntry('preview-tools/cdr/cdr2xhtml.exe') -or !$zip.GetEntry('preview-tools/ghostscript/bin/gswin64c.exe')) {
+              throw "The ZIP is missing an executable or a preview runtime."
+            }
+          } finally { $zip.Dispose() }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: arke-windows-x64-upload-picker
+          path: dist/
+          if-no-files-found: error
